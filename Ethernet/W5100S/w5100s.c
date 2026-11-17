@@ -470,18 +470,33 @@ void wiz_recv_ignore(uint8_t sn, uint16_t len) {
     setSn_RX_RD(sn, ptr);
 }
 
+/* Waits for an MDIO command; bounded by WIZCHIP_WAIT_LIMIT reads, so that a
+   chip that does not answer cannot hang the caller (report v1.1). */
+uint8_t wiz_mdio_timeout = 0;
+
+static void wiz_mdio_wait(void) {
+    uint32_t n = 0;
+    wiz_mdio_timeout = 0;
+    while (WIZCHIP_READ(PHYACR)) { //wait for command complete
+        if ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT)) {
+            wiz_mdio_timeout = 1;
+            break;
+        }
+    }
+}
+
 void wiz_mdio_write(uint8_t PHYMDIO_regadr, uint16_t var) {
     WIZCHIP_WRITE(PHYRAR, PHYMDIO_regadr);
     WIZCHIP_WRITE(PHYDIR, (uint8_t)(var >> 8));
     WIZCHIP_WRITE(PHYDIR + 1, (uint8_t)(var));
     WIZCHIP_WRITE(PHYACR, PHYACR_WRITE);
-    while (WIZCHIP_READ(PHYACR)); //wait for command complete
+    wiz_mdio_wait();
 }
 
 uint16_t wiz_mdio_read(uint8_t PHYMDIO_regadr) {
     WIZCHIP_WRITE(PHYRAR, PHYMDIO_regadr);
     WIZCHIP_WRITE(PHYACR, PHYACR_READ);
-    while (WIZCHIP_READ(PHYACR)); //wait for command complete
+    wiz_mdio_wait();
     return ((uint16_t)WIZCHIP_READ(PHYDOR) << 8) | WIZCHIP_READ(PHYDOR + 1);
 }
 

@@ -41,19 +41,33 @@ int MQTTDeserialize_subscribe(unsigned char* dup, unsigned short* packetid, int 
     int mylen = 0;
 
     FUNC_ENTRY;
+    if (buflen < 2) {
+        goto exit;    /* not even a fixed header */
+    }
     header.byte = readChar(&curdata);
     if (header.bits.type != SUBSCRIBE) {
         goto exit;
     }
     *dup = header.bits.dup;
 
-    curdata += (rc = MQTTPacket_decodeBuf(curdata, &mylen)); /* read remaining length */
+    if (!readMQTTRemainingLength(&curdata, buf + buflen, &mylen)) {
+        goto exit;    /* the remaining length runs past the buffer */
+    }
+    if (mylen > buflen - (int)(curdata - buf)) {
+        goto exit;    /* longer than the buffer */
+    }
     enddata = curdata + mylen;
+    if (enddata - curdata < 2) {
+        goto exit;
+    }
 
     *packetid = readInt(&curdata);
 
     *count = 0;
     while (curdata < enddata) {
+        if (*count >= maxcount) {
+            goto exit;    /* more topic filters than the arrays hold */
+        }
         if (!readMQTTLenString(&topicFilters[*count], &curdata, enddata)) {
             goto exit;
         }
@@ -62,6 +76,9 @@ int MQTTDeserialize_subscribe(unsigned char* dup, unsigned short* packetid, int 
         }
         requestedQoSs[*count] = readChar(&curdata);
         (*count)++;
+    }
+    if (*count == 0) {
+        goto exit;    /* a SUBSCRIBE has at least one topic filter */
     }
 
     rc = 1;

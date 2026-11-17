@@ -67,7 +67,7 @@ extern "C" {
 #if (_WIZCHIP_IO_MODE_ == _WIZCHIP_IO_MODE_BUS_DIR_)
 #define _W5100S_IO_BASE_     _WIZCHIP_IO_BASE_
 #elif (_WIZCHIP_IO_MODE_ == _WIZCHIP_IO_MODE_BUS_INDIR_)
-#define IDM_OR             ((_WIZCHIP_IO_BASE  + 0x0000))
+#define IDM_OR             ((_WIZCHIP_IO_BASE_ + 0x0000))
 #define IDM_AR0            ((_WIZCHIP_IO_BASE_ + 0x0001))
 #define IDM_AR1            ((_WIZCHIP_IO_BASE_ + 0x0002))
 #define IDM_DR             ((_WIZCHIP_IO_BASE_ + 0x0003))
@@ -1835,7 +1835,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define setMR(mr) 	WIZCHIP_WRITE(MR,mr)
 #else
-#define setMR(mr)    (*((uint8_t*)MR) = mr)
+#define setMR(mr)    (*((volatile uint8_t*)MR) = mr)
 #endif
 
 /**
@@ -1847,7 +1847,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define getMR() 		WIZCHIP_READ(MR)
 #else
-#define getMR()      (*(uint8_t*)MR)
+#define getMR()      (*(volatile uint8_t*)MR)
 #endif
 
 /**
@@ -3299,6 +3299,12 @@ void wiz_mdio_write(uint8_t PHYMDIO_regadr, uint16_t var);
     @return The value of the PHY register
 */
 uint16_t wiz_mdio_read(uint8_t PHYMDIO_regadr);
+
+/**
+    @brief 1 when the last MDIO command did not complete within @ref WIZCHIP_WAIT_LIMIT reads.
+    @details The chip did not answer (report v1.1); the value read is then not valid.
+*/
+extern uint8_t wiz_mdio_timeout;
 
 /**
     @ingroup Special_function_W5100S

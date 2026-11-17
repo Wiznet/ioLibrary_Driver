@@ -28,7 +28,20 @@ const char* MQTTPacket_names[] = {
 
 
 const char* MQTTPacket_getName(unsigned short packetid) {
+    if (packetid >= sizeof(MQTTPacket_names) / sizeof(MQTTPacket_names[0])) {
+        return "UNKNOWN";
+    }
     return MQTTPacket_names[packetid];
+}
+
+
+/* Index of the next character after snprintf() returned n at index i: the
+   output stops at the end of strbuf. */
+static int nextIndex(int i, int n, int strbuflen) {
+    if ((n < 0) || (n >= strbuflen - i)) {
+        return (strbuflen > 0) ? (strbuflen - 1) : 0;
+    }
+    return i + n;
 }
 
 
@@ -39,18 +52,19 @@ int MQTTStringFormat_connect(char* strbuf, int strbuflen, MQTTPacket_connectData
                         "CONNECT MQTT version %d, client id %.*s, clean session %d, keep alive %d",
                         (int)data->MQTTVersion, data->clientID.lenstring.len, data->clientID.lenstring.data,
                         (int)data->cleansession, data->keepAliveInterval);
+    strindex = nextIndex(0, strindex, strbuflen);
     if (data->willFlag)
-        strindex += snprintf(&strbuf[strindex], strbuflen - strindex,
+        strindex = nextIndex(strindex, snprintf(&strbuf[strindex], strbuflen - strindex,
                              ", will QoS %d, will retain %d, will topic %.*s, will message %.*s",
                              data->will.qos, data->will.retained,
                              data->will.topicName.lenstring.len, data->will.topicName.lenstring.data,
-                             data->will.message.lenstring.len, data->will.message.lenstring.data);
+                             data->will.message.lenstring.len, data->will.message.lenstring.data), strbuflen);
     if (data->username.lenstring.data && data->username.lenstring.len > 0)
-        strindex += snprintf(&strbuf[strindex], strbuflen - strindex,
-                             ", user name %.*s", data->username.lenstring.len, data->username.lenstring.data);
+        strindex = nextIndex(strindex, snprintf(&strbuf[strindex], strbuflen - strindex,
+                             ", user name %.*s", data->username.lenstring.len, data->username.lenstring.data), strbuflen);
     if (data->password.lenstring.data && data->password.lenstring.len > 0)
-        strindex += snprintf(&strbuf[strindex], strbuflen - strindex,
-                             ", password %.*s", data->password.lenstring.len, data->password.lenstring.data);
+        strindex = nextIndex(strindex, snprintf(&strbuf[strindex], strbuflen - strindex,
+                             ", password %.*s", data->password.lenstring.len, data->password.lenstring.data), strbuflen);
     return strindex;
 }
 
@@ -73,9 +87,9 @@ int MQTTStringFormat_publish(char* strbuf, int strbuflen, unsigned char dup, int
 
 
 int MQTTStringFormat_ack(char* strbuf, int strbuflen, unsigned char packettype, unsigned char dup, unsigned short packetid) {
-    int strindex = snprintf(strbuf, strbuflen, "%s, packet id %d", MQTTPacket_names[packettype], packetid);
+    int strindex = nextIndex(0, snprintf(strbuf, strbuflen, "%s, packet id %d", MQTTPacket_getName(packettype), packetid), strbuflen);
     if (dup) {
-        strindex += snprintf(strbuf + strindex, strbuflen - strindex, ", dup %d", dup);
+        strindex = nextIndex(strindex, snprintf(strbuf + strindex, strbuflen - strindex, ", dup %d", dup), strbuflen);
     }
     return strindex;
 }
@@ -110,8 +124,23 @@ char* MQTTFormat_toClientString(char* strbuf, int strbuflen, unsigned char* buf,
     int index = 0;
     int rem_length = 0;
     MQTTHeader header = {0};
+    if (buflen < 2) {
+        if (strbuflen > 0) {
+            strbuf[0] = '\0';
+        }
+        return strbuf;    /* not even a fixed header */
+    }
     header.byte = buf[index++];
-    index += MQTTPacket_decodeBuf(&buf[index], &rem_length);
+    {
+        unsigned char* p = &buf[index];
+        if (!readMQTTRemainingLength(&p, buf + buflen, &rem_length)) {
+            if (strbuflen > 0) {
+                strbuf[0] = '\0';
+            }
+            return strbuf;    /* the remaining length runs past the buffer */
+        }
+        index = (int)(p - buf);
+    }
 
     switch (header.bits.type) {
     case CONNACK: {
@@ -174,8 +203,23 @@ char* MQTTFormat_toServerString(char* strbuf, int strbuflen, unsigned char* buf,
     int rem_length = 0;
     MQTTHeader header = {0};
 
+    if (buflen < 2) {
+        if (strbuflen > 0) {
+            strbuf[0] = '\0';
+        }
+        return strbuf;    /* not even a fixed header */
+    }
     header.byte = buf[index++];
-    index += MQTTPacket_decodeBuf(&buf[index], &rem_length);
+    {
+        unsigned char* p = &buf[index];
+        if (!readMQTTRemainingLength(&p, buf + buflen, &rem_length)) {
+            if (strbuflen > 0) {
+                strbuf[0] = '\0';
+            }
+            return strbuf;    /* the remaining length runs past the buffer */
+        }
+        index = (int)(p - buf);
+    }
 
     switch (header.bits.type) {
     case CONNECT: {
@@ -236,6 +280,8 @@ char* MQTTFormat_toServerString(char* strbuf, int strbuflen, unsigned char* buf,
         snprintf(strbuf, strbuflen, "%s", MQTTPacket_names[header.bits.type]);
         break;
     }
-    strbuf[strbuflen] = '\0';
+    if (strbuflen > 0) {
+        strbuf[strbuflen - 1] = '\0';
+    }
     return strbuf;
 }

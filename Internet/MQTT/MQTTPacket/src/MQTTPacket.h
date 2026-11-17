@@ -96,6 +96,7 @@ int MQTTPacket_equals(MQTTString* a, char* b);
 int MQTTPacket_encode(unsigned char* buf, int length);
 int MQTTPacket_decode(int (*getcharfn)(unsigned char*, int), int* value);
 int MQTTPacket_decodeBuf(unsigned char* buf, int* value);
+int readMQTTRemainingLength(unsigned char** pptr, unsigned char* enddata, int* value);
 
 int readInt(unsigned char** pptr);
 char readChar(unsigned char** pptr);

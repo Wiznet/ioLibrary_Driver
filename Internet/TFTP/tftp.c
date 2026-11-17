@@ -48,13 +48,26 @@ static TFTP_OPTION default_tftp_opt = {
 
 uint8_t g_progress_state = TFTP_PROGRESS;
 
-#ifdef __TFTP_DEBUG__
+// Defined in every build: tftp.h declares it, and an application that sets
+// it (dbg_level = 0 to silence the output) must still link when the debug
+// output is off.
 int dbg_level = (INFO_DBG | ERROR_DBG | IPC_DBG);
-#endif
 
 /* static function define ---------------------------------------*/
+/* 16-bit fields in network order, one byte at a time (packets need not be aligned) */
+static uint16_t tftp_rd16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void tftp_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
 static void set_filename(uint8_t *file, uint32_t file_size) {
-    memcpy(g_filename, file, file_size);
+    if (file != g_filename) {   // a resent request passes g_filename itself
+        memcpy(g_filename, file, file_size);
+    }
 }
 
 static inline void set_server_ip(uint32_t ipaddr) {
@@ -113,7 +126,7 @@ static inline uint16_t get_block_number() {
 static int open_tftp_socket(uint8_t sock) {
     uint8_t sd, sck_state;
 
-    sd = socket(sock, Sn_MR_UDP, 51000, SF_IO_NONBLOCK);
+    sd = socket(sock, Sn_MR_UDP, sock_random_port(sock), SF_IO_NONBLOCK);   // random TID (RFC 1350 section 4)
     if (sd != sock) {
         //DBG_PRINT(ERROR_DBG, "[%s] socket error\r\n", __func__);
         return -1;
@@ -149,10 +162,41 @@ static int send_udp_packet(int socket, uint8_t *packet, uint32_t len, uint32_t i
     return snd_len;
 }
 
+/* Reads and drops the rest of a datagram longer than the receive limit.
+   Returns 1 if there was a rest. */
+static uint8_t drop_udp_rest(int socket, uint8_t *packet, uint32_t len) {
+    uint16_t rest = 0;
+    uint8_t ip[16];
+    uint16_t port;
+    uint8_t dropped;
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+    uint8_t ip_len;
+#endif
+
+    getsockopt(socket, SO_REMAINSIZE, &rest);
+    dropped = (uint8_t)(rest != 0);
+    while (rest != 0) {
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+        if (recvfrom(socket, packet, (rest < len) ? rest : len, ip, &port, &ip_len) <= 0) {
+#else
+        if (recvfrom(socket, packet, (rest < len) ? rest : len, ip, &port) <= 0) {
+#endif
+            break;
+        }
+        rest = 0;
+        getsockopt(socket, SO_REMAINSIZE, &rest);
+    }
+    return dropped;
+}
+
+/* Receives one datagram of at most len bytes. Returns its length, 0 when there
+   is none, or -1 when the socket is not open, the read failed or the datagram
+   was longer (it is dropped). */
 static int recv_udp_packet(int socket, uint8_t *packet, uint32_t len, uint32_t *ip, uint16_t *port) {
     int ret;
     uint8_t sck_state;
     uint16_t recv_len;
+    int32_t rlen;
 #if 1
     // 20231019 taylor
     uint8_t addr_len;
@@ -176,22 +220,26 @@ static int recv_udp_packet(int socket, uint8_t *packet, uint32_t len, uint32_t *
 #if 1
             // 20231019 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
-            recv_len = recvfrom(socket, packet, len, (uint8_t *)ip, port, &addr_len);
+            rlen = recvfrom(socket, packet, len, (uint8_t *)ip, port, &addr_len);
 #else
-            recv_len = recvfrom(socket, packet, len, (uint8_t *)ip, port);
+            rlen = recvfrom(socket, packet, len, (uint8_t *)ip, port);
 #endif
 #else
-            recv_len = recvfrom(socket, packet, len, (uint8_t *)ip, port);
+            rlen = recvfrom(socket, packet, len, (uint8_t *)ip, port);
 #endif
-            if (recv_len < 0) {
+            if (rlen <= 0) {
                 //DBG_PRINT(ERROR_DBG, "[%s] recvfrom error\r\n", __func__);
                 return -1;
+            }
+            if (drop_udp_rest(socket, packet, len)) {
+                return -1;          // longer than any message of this client
             }
 
             *ip = ntohl(*ip);
 
-            return recv_len;
+            return rlen;
         }
+        return 0;       // nothing received
     }
     return -1;
 }
@@ -236,23 +284,42 @@ static void process_tftp_option(uint8_t *msg, uint32_t msg_len) {
     /* TODO Option Process */
 }
 
+/* Appends the string s and its terminator at *pkt if it fits before end. */
+static int tftp_put_str(uint8_t **pkt, const uint8_t *end, const uint8_t *s) {
+    size_t n = strlen((const char *)s) + 1;
+
+    if (n > (size_t)(end - *pkt)) {
+        return -1;
+    }
+    memcpy(*pkt, s, n);
+    *pkt += n;
+    return 0;
+}
+
 static void send_tftp_rrq(uint8_t *filename, uint8_t *mode, TFTP_OPTION *opt, uint8_t opt_len) {
-    uint8_t snd_buf[MAX_MTU_SIZE];
+    // The request is short: opcode, a name of at most FILE_NAME_SIZE - 1
+    // characters, the mode and the "timeout" option. It used to be built in
+    // a MAX_MTU_SIZE (1514) byte stack buffer.
+    uint8_t snd_buf[TFTP_RRQ_BUF_SIZE];
     uint8_t *pkt = snd_buf;
+    const uint8_t *end = snd_buf + sizeof(snd_buf);
     uint32_t i, len;
 
-    *((uint16_t *)pkt) = htons(TFTP_RRQ);
+    tftp_wr16(pkt, TFTP_RRQ);
     pkt += 2;
-    strcpy((char *)pkt, (const char *)filename);
-    pkt += strlen((char *)filename) + 1;
-    strcpy((char *)pkt, (const char *)mode);
-    pkt += strlen((char *)mode) + 1;
+    // TFTP_RRQ_BUF_SIZE follows FILE_NAME_SIZE, so a request that does not
+    // fit means the mode or option strings were changed. Report it instead
+    // of waiting for a reply to a request that was never sent.
+    if ((tftp_put_str(&pkt, end, filename) != 0) || (tftp_put_str(&pkt, end, mode) != 0)) {
+        g_progress_state = TFTP_FAIL;
+        return;
+    }
 
     for (i = 0 ; i < opt_len ; i++) {
-        strcpy((char *)pkt, (const char *)opt[i].code);
-        pkt += strlen((char *)opt[i].code) + 1;
-        strcpy((char *)pkt, (const char *)opt[i].value);
-        pkt += strlen((char *)opt[i].value) + 1;
+        if ((tftp_put_str(&pkt, end, opt[i].code) != 0) || (tftp_put_str(&pkt, end, opt[i].value) != 0)) {
+            g_progress_state = TFTP_FAIL;
+            return;
+        }
     }
 
     len = pkt - snd_buf;
@@ -325,9 +392,9 @@ static void send_tftp_ack(uint16_t block_number) {
     uint8_t snd_buf[4];
     uint8_t *pkt = snd_buf;
 
-    *((uint16_t *)pkt) = htons((uint16_t)TFTP_ACK);
+    tftp_wr16(pkt, (uint16_t)TFTP_ACK);
     pkt += 2;
-    *((uint16_t *)pkt) = htons(block_number);
+    tftp_wr16(pkt, block_number);
     pkt += 2;
 
     send_udp_packet(g_tftp_socket, snd_buf, 4, get_server_ip(), get_server_port());
@@ -394,29 +461,33 @@ static void recv_tftp_wrq(uint8_t *msg, uint32_t msg_len) {
     /* When TFTP Server Mode */
 }
 
+/* msg_len is at least 4 (checked by recv_tftp_packet()) */
 static void recv_tftp_data(uint8_t *msg, uint32_t msg_len) {
-    TFTP_DATA_T *data = (TFTP_DATA_T *)msg;
-
-    data->opcode = ntohs(data->opcode);
-    data->block_num = ntohs(data->block_num);
+    uint16_t block_num = tftp_rd16(&msg[2]);
+    uint32_t data_len = msg_len - 4;
 #ifdef __TFTP_DEBUG__
-    DBG_PRINT(IPC_DBG, "<< TFTP_DATA : opcode(%d), block_num(%d)\r\n", data->opcode, data->block_num);
+    DBG_PRINT(IPC_DBG, "<< TFTP_DATA : opcode(%d), block_num(%d)\r\n", TFTP_DATA, block_num);
 #endif
+
+    if (data_len > TFTP_BLK_SIZE) {
+        return;     // larger than a block: no block size option is negotiated
+    }
 
     switch (get_tftp_state()) {
     case STATE_RRQ :
     case STATE_OACK :
-        if (data->block_num == 1) {
-            set_tftp_state(STATE_DATA);
-            set_block_number(data->block_num);
-#ifdef F_STORAGE
-            save_data(data->data, msg_len - 4, data->block_num);
-#endif
-            tftp_cancel_timeout();
+        if (block_num != 1) {
+            break;  // only block 1 starts the transfer
         }
-        send_tftp_ack(data->block_num);
+        set_tftp_state(STATE_DATA);
+        set_block_number(block_num);
+#ifdef F_STORAGE
+        save_data(&msg[4], data_len, block_num);
+#endif
+        tftp_cancel_timeout();
+        send_tftp_ack(block_num);
 
-        if ((msg_len - 4) < TFTP_BLK_SIZE) {
+        if (data_len < TFTP_BLK_SIZE) {
             init_tftp();
             g_progress_state = TFTP_SUCCESS;
         }
@@ -424,18 +495,20 @@ static void recv_tftp_data(uint8_t *msg, uint32_t msg_len) {
         break;
 
     case STATE_DATA :
-        if (data->block_num == (get_block_number() + 1)) {
-            set_block_number(data->block_num);
+        if (block_num == (uint16_t)(get_block_number() + 1)) {    // block numbers wrap to 0
+            set_block_number(block_num);
 #ifdef F_STORAGE
-            save_data(data->data, msg_len - 4, data->block_num);
+            save_data(&msg[4], data_len, block_num);
 #endif
             tftp_cancel_timeout();
-        }
-        send_tftp_ack(data->block_num);
+            send_tftp_ack(block_num);
 
-        if ((msg_len - 4) < TFTP_BLK_SIZE) {
-            init_tftp();
-            g_progress_state = TFTP_SUCCESS;
+            if (data_len < TFTP_BLK_SIZE) {
+                init_tftp();
+                g_progress_state = TFTP_SUCCESS;
+            }
+        } else if (block_num == get_block_number()) {
+            send_tftp_ack(block_num);   // our ACK was lost: acknowledge the block again
         }
 
         break;
@@ -492,15 +565,12 @@ static void recv_tftp_oack(uint8_t *msg, uint32_t msg_len) {
     }
 }
 
+/* msg_len is at least 4 (checked by recv_tftp_packet()) */
 static void recv_tftp_error(uint8_t *msg, uint32_t msg_len) {
-    TFTP_ERROR_T *data = (TFTP_ERROR_T *)msg;
-
-    data->opcode = ntohs(data->opcode);
-    data->error_code = ntohs(data->error_code);
-
 #ifdef __TFTP_DEBUG__
-    DBG_PRINT(IPC_DBG, "<< TFTP_ERROR : %d (%s)\r\n", data->error_code, data->error_msg);
-    DBG_PRINT(ERROR_DBG, "[%s] Error Code : %d (%s)\r\n", __func__, data->error_code, data->error_msg);
+    // the message need not be terminated: print at most what was received
+    DBG_PRINT(IPC_DBG, "<< TFTP_ERROR : %d (%.*s)\r\n", tftp_rd16(&msg[2]), (int)(msg_len - 4), &msg[4]);
+    DBG_PRINT(ERROR_DBG, "[%s] Error Code : %d (%.*s)\r\n", __func__, tftp_rd16(&msg[2]), (int)(msg_len - 4), &msg[4]);
 #endif
     init_tftp();
     g_progress_state = TFTP_FAIL;
@@ -518,7 +588,11 @@ static void recv_tftp_packet(uint8_t *packet, uint32_t packet_len, uint32_t from
         return;
     }
 
-    opcode = ntohs(*((uint16_t *)packet));
+    if (packet_len < 4) {
+        return;     // every message this client handles has at least 4 bytes
+    }
+
+    opcode = tftp_rd16(packet);
 
     /* Set Server Port */
     if ((get_tftp_state() == STATE_WRQ) || (get_tftp_state() == STATE_RRQ)) {
@@ -526,6 +600,8 @@ static void recv_tftp_packet(uint8_t *packet, uint32_t packet_len, uint32_t from
 #ifdef __TFTP_DEBUG__
         DBG_PRINT(INFO_DBG, "[%s] Set Server Port : %d\r\n", __func__, from_port);
 #endif
+    } else if (from_port != get_server_port()) {
+        return;     // another transfer ID (RFC 1350 section 4)
     }
 
     switch (opcode) {
@@ -572,7 +648,8 @@ void TFTP_exit(void) {
 }
 
 int TFTP_run(void) {
-    uint16_t len, from_port;
+    int len;
+    uint16_t from_port;
     uint32_t from_ip;
 
     /* Timeout Process */
@@ -610,9 +687,11 @@ int TFTP_run(void) {
 
     /* Receive Packet Process */
     len = recv_udp_packet(g_tftp_socket, g_tftp_rcv_buf, MAX_MTU_SIZE, &from_ip, &from_port);
-    if (len < 0) {
+    if (len <= 0) {
 #ifdef __TFTP_DEBUG__
-        DBG_PRINT(ERROR_DBG, "[%s] recv_udp_packet error\r\n", __func__);
+        if (len < 0) {     // 0: nothing received
+            DBG_PRINT(ERROR_DBG, "[%s] recv_udp_packet error\r\n", __func__);
+        }
 #endif
         return g_progress_state;
     }
@@ -623,6 +702,14 @@ int TFTP_run(void) {
 }
 
 void TFTP_read_request(uint32_t server_ip, uint8_t *filename) {
+    if (memchr(filename, 0, FILE_NAME_SIZE) == NULL) {
+        // the name and its terminator do not fit in g_filename
+#ifdef __TFTP_DEBUG__
+        DBG_PRINT(ERROR_DBG, "[%s] file name longer than %d characters\r\n", __func__, FILE_NAME_SIZE - 1);
+#endif
+        g_progress_state = TFTP_FAIL;
+        return;
+    }
     set_server_ip(server_ip);
 #ifdef __TFTP_DEBUG__
     DBG_PRINT(INFO_DBG, "[%s] Set Tftp Server : %x\r\n", __func__, server_ip);

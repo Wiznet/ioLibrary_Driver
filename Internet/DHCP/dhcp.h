@@ -61,9 +61,31 @@ extern "C" {
 #endif
 
 
-/* Retry to processing DHCP */
+/* Retry to processing DHCP
+   A message without a reply is sent again after DHCP_WAIT_TIME seconds, and the
+   wait doubles after each retransmission up to DHCP_MAX_WAIT_TIME (RFC 2131 4.1).
+   After MAX_DHCP_RETRY retransmissions and one more wait the client gives up:
+   a DISCOVER ends in DHCP_FAILED, a REQUEST goes back to DISCOVER. While a lease
+   is still in the chip (a renewal got no answer) a DISCOVER that gives up is
+   not DHCP_FAILED: the client keeps the lease and searches again until the
+   lease expires (then DHCP_IP_LOST).
+   With the defaults: sent at 0, 4 and 12 s, given up at 28 s.
+   All three can be set at build time (for example -DDHCP_WAIT_TIME=2). */
+#ifndef MAX_DHCP_RETRY
 #define	MAX_DHCP_RETRY          2        ///< Maximum retry count
-#define	DHCP_WAIT_TIME          10       ///< Wait Time 10s
+#endif
+#ifndef DHCP_WAIT_TIME
+#define	DHCP_WAIT_TIME          4        ///< Wait before the first retransmission, unit 1s
+#endif
+#ifndef DHCP_MAX_WAIT_TIME
+#define	DHCP_MAX_WAIT_TIME      64       ///< Longest wait between retransmissions, unit 1s
+#endif
+#if (MAX_DHCP_RETRY < 0) || (MAX_DHCP_RETRY > 127)
+#error "MAX_DHCP_RETRY must be 0 to 127"
+#endif
+#if (DHCP_WAIT_TIME < 1) || (DHCP_MAX_WAIT_TIME < DHCP_WAIT_TIME)
+#error "DHCP_WAIT_TIME must be at least 1 and not above DHCP_MAX_WAIT_TIME"
+#endif
 
 
 /* UDP port numbers for DHCP */
@@ -79,18 +101,21 @@ extern "C" {
     @brief return value of @ref DHCP_run()
 */
 enum {
-    DHCP_FAILED = 0,  ///< Processing Fail
+    DHCP_FAILED = 0,  ///< No server answered and the device has no lease (with a lease in use the client goes on searching instead)
     DHCP_RUNNING,     ///< Processing DHCP protocol
-    DHCP_IP_ASSIGN,   ///< First Occupy IP from DHPC server      (if cbfunc == null, act as default default_ip_assign)
-    DHCP_IP_CHANGED,  ///< Change IP address by new ip from DHCP (if cbfunc == null, act as default default_ip_update)
+    DHCP_IP_ASSIGN,   ///< A new lease was written to the chip: the first one, or one after a restart (if cbfunc == null, act as default default_ip_assign)
+    DHCP_IP_CHANGED,  ///< A renewal, or the search after an unanswered renewal, changed the IP address, subnet mask or gateway (if cbfunc == null, act as default default_ip_update)
     DHCP_IP_LEASED,   ///< Stand by
-    DHCP_STOPPED      ///< Stop processing DHCP protocol
+    DHCP_STOPPED,     ///< Stop processing DHCP protocol
+    DHCP_IP_LOST      ///< The server sent a NAK or the lease expired: the address was removed from the chip and the client starts over
 };
 
 /*
     @brief DHCP client initialization (outside of the main loop)
     @param s   - socket number
-    @param buf - buffer for processing DHCP message
+    @param buf - buffer for processing DHCP message. It must hold at least 548 bytes
+                 (one DHCP message); every message sent fills 548 bytes and a received
+                 message is cut to 548 bytes.
 */
 void DHCP_init(uint8_t s, uint8_t * buf);
 
@@ -103,8 +128,18 @@ void DHCP_time_handler(void);
 /*
     @brief Register call back function
     @param ip_assign   - callback func when IP is assigned from DHCP server first
-    @param ip_update   - callback func when IP is changed
+    @param ip_update   - callback func when a renewal changes the IP address, subnet mask or gateway.
+                         The default writes the new values to the chip without resetting it, so
+                         other sockets and chip settings are kept. Connections that used the old
+                         address stop working and have to be opened again by the application.
     @param ip_conflict - callback func when the assigned IP is conflict with others.
+                         It is called after the DHCPDECLINE is sent. The declined address was
+                         never written to the chip. The default does not reset the chip.
+                         The client sends a new DISCOVER after about 10 seconds (RFC 2131 3.1).
+    @note On the W6100 and W6300 the default ip_assign and ip_update open the network lock
+          (NETLCKR) for the writes and restore it afterwards.
+    @note When the lease is lost (@ref DHCP_IP_LOST) the client itself writes 0.0.0.0 to the
+          IP address, subnet mask and gateway registers, whatever callbacks are registered.
 */
 void reg_dhcp_cbfunc(void(*ip_assign)(void), void(*ip_update)(void), void(*ip_conflict)(void));
 
@@ -117,8 +152,11 @@ void reg_dhcp_cbfunc(void(*ip_assign)(void), void(*ip_update)(void), void(*ip_co
               @ref DHCP_IP_CHANGED \n
   			  @ref DHCP_IP_LEASED  \n
               @ref DHCP_STOPPED    \n
+              @ref DHCP_IP_LOST    \n
 
     @note This function is always called by you main task.
+    @note After @ref DHCP_IP_LOST the device has no address until the next @ref DHCP_IP_ASSIGN.
+          Sockets that used the old address have to be opened again by the application.
 */
 uint8_t DHCP_run(void);
 

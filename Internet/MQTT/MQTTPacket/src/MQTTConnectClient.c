@@ -138,12 +138,20 @@ int MQTTDeserialize_connack(unsigned char* sessionPresent, unsigned char* connac
     MQTTConnackFlags flags = {0};
 
     FUNC_ENTRY;
+    if (buflen < 2) {
+        goto exit;    /* not even a fixed header */
+    }
     header.byte = readChar(&curdata);
     if (header.bits.type != CONNACK) {
         goto exit;
     }
 
-    curdata += (rc = MQTTPacket_decodeBuf(curdata, &mylen)); /* read remaining length */
+    if (!readMQTTRemainingLength(&curdata, buf + buflen, &mylen)) {
+        goto exit;    /* the remaining length runs past the buffer */
+    }
+    if (mylen > buflen - (int)(curdata - buf)) {
+        goto exit;    /* longer than the buffer */
+    }
     enddata = curdata + mylen;
     if (enddata - curdata < 2) {
         goto exit;

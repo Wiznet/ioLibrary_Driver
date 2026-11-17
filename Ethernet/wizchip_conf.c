@@ -50,6 +50,7 @@
 //*****************************************************************************/
 //A20140501 : for use the type - ptrdiff_t
 #include <stddef.h>
+#include <stdlib.h>
 //
 
 #include "wizchip_conf.h"
@@ -271,6 +272,15 @@ _WIZCHIP  WIZCHIP = {
             //wizchip_bus_writebyte
             wizchip_bus_readdata,
             wizchip_bus_writedata
+#if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_BUS_) && \
+    ((_WIZCHIP_ == W5100S) || (_WIZCHIP_ == W6100) || (_WIZCHIP_ == W6300))
+            // The W5100S, W6100 and W6300 bus drivers call the buffer callbacks
+            // without a NULL check, so they start as the defaults. In SPI
+            // builds these slots are the SPI burst callbacks and stay NULL
+            // (byte transfers).
+            , wizchip_bus_read_buf
+            , wizchip_bus_write_buf
+#endif
         },
 
     }
@@ -430,12 +440,43 @@ void reg_wizchip_qspi_cbfunc(void (*qspi_rb)(uint8_t opcode, uint16_t addr, uint
 }
 #endif
 
+/* Random number source of the library, see reg_wizchip_rand_cbfunc(). */
+static uint16_t (*wizchip_rand_cb)(void) = NULL;
+
+void reg_wizchip_rand_cbfunc(uint16_t (*rand16)(void)) {
+    wizchip_rand_cb = rand16;
+}
+
+uint16_t wizchip_rand16(void) {
+    if (wizchip_rand_cb) {
+        return wizchip_rand_cb();
+    }
+    /* rand() of the C library: at least 15 bits per call, and predictable (the
+       seed is fixed unless the application calls srand()). Not a security measure. */
+    return (uint16_t)(((unsigned)rand() << 8) ^ (unsigned)rand());
+}
+
+uint32_t wizchip_rand32(void) {
+    uint32_t hi = wizchip_rand16();
+    return (hi << 16) | wizchip_rand16();
+}
+
 int8_t ctlwizchip(ctlwizchip_type cwtype, void* arg) {
     //teddy 240122
 #if	_WIZCHIP_ == W5100S || _WIZCHIP_ == W5200 || _WIZCHIP_ == W5500 || _WIZCHIP_ == W6100 || _WIZCHIP_ == W6300
-    uint8_t tmp = *(uint8_t*) arg;
+    uint8_t tmp = 0;
 #endif
     uint8_t* ptmp[2] = {0, 0};
+
+    // Every request except these needs arg.
+    if ((arg == 0) && (cwtype != CW_RESET_WIZCHIP) && (cwtype != CW_INIT_WIZCHIP) && (cwtype != CW_RESET_PHY)) {
+        return -1;
+    }
+#if	_WIZCHIP_ == W5100S || _WIZCHIP_ == W5200 || _WIZCHIP_ == W5500 || _WIZCHIP_ == W6100 || _WIZCHIP_ == W6300
+    if (arg != 0) {
+        tmp = *(uint8_t*) arg;
+    }
+#endif
     switch (cwtype) {
         //teddy 240122
 #if _WIZCHIP_ == W6100 || _WIZCHIP_ == W6300
@@ -535,8 +576,11 @@ int8_t ctlwizchip(ctlwizchip_type cwtype, void* arg) {
     case CW_GET_PHYSTATUS:
 #if 1
         // 20231012 taylor
-#if _WIZCHIP_ == W5500
+#if _WIZCHIP_ == W5500 || _WIZCHIP_ == W6100 || _WIZCHIP_ == W6300
+        // W6100/W6300: checked on W6300 silicon (speed and duplex follow PHYSR in every mode)
         wizphy_getphystat((wiz_PhyConf*)arg);
+#else
+        return -1;  // no PHY status read on this chip; arg is left unchanged
 #endif
 #else
         wizphy_getphystat((wiz_PhyConf*)arg);
@@ -546,7 +590,8 @@ int8_t ctlwizchip(ctlwizchip_type cwtype, void* arg) {
         //teddy 240122
 #if _WIZCHIP_ == W6100 ||_WIZCHIP_ == W6300
         wizphy_setphypmode(*(uint8_t*)arg);
-        break;
+        // wizphy_setphypmode() returns nothing here: report whether the mode took effect
+        return (wizphy_getphypmode() == (int8_t)(*(uint8_t*)arg)) ? 0 : -1;
 #else
         return wizphy_setphypmode(*(uint8_t*)arg);
 #endif
@@ -590,6 +635,7 @@ int8_t ctlnetwork(ctlnetwork_type cntype, void* arg) {
         //teddy 240122
 #elif ((_WIZCHIP_ == 6100)||(_WIZCHIP_ == W6300))
         wizchip_setnetmode(*(netmode_type*)arg);
+        break;
 #endif
     case CN_GET_NETMODE:
         *(netmode_type*)arg = wizchip_getnetmode();
@@ -672,48 +718,77 @@ void wizchip_sw_reset(void) {
 #endif
 }
 
+#if _WIZCHIP_ < W5200
+#define WIZCHIP_BUF_TOTAL_KB    8     // per direction, W5100 and W5100S
+#elif _WIZCHIP_ == W6300
+#define WIZCHIP_BUF_TOTAL_KB    32
+#else
+#define WIZCHIP_BUF_TOTAL_KB    16    // W5200, W5500, W6100 (W5300 is checked separately)
+#endif
+
+/* Returns 1 if kb is a socket buffer size this chip can be given. */
+static uint8_t wizchip_bufsize_ok(uint8_t kb) {
+#if _WIZCHIP_ < W5200
+    return (uint8_t)(kb <= 8);      // 2-bit exponent; other values round down as before
+#elif _WIZCHIP_ == W5300
+    return (uint8_t)(kb <= 64);     //No use 64KB even if W5300 support max 64KB memory allocation
+#elif _WIZCHIP_ == W6300
+    return (uint8_t)(kb <= 32 && (kb & (kb - 1)) == 0);
+#else
+    return (uint8_t)(kb <= 16 && (kb & (kb - 1)) == 0);
+#endif
+}
+
 int8_t wizchip_init(uint8_t* txsize, uint8_t* rxsize) {
     int8_t i;
 #if _WIZCHIP_ < W5200
     int8_t j;
 #endif
-    int8_t tmp = 0;
-    wizchip_sw_reset();
-    if (txsize) {
-        tmp = 0;
-        //M20150601 : For integrating with W5300
-#if _WIZCHIP_ == W5300
-        for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
-            if (txsize[i] > 64) {
-                return -1;    //No use 64KB even if W5300 support max 64KB memory allocation
-            }
-            tmp += txsize[i];
-            if (tmp > 128) {
-                return -1;
-            }
-        }
-        if (tmp % 8) {
-            return -1;
-        }
-#else
-        for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
-            tmp += txsize[i];
+    uint16_t txsum = 0;
+    uint16_t rxsum = 0;
 
-#if _WIZCHIP_ < W5200	//2016.10.28 peter add condition for w5100 and w5100s
-            if (tmp > 8) {
+    // Check every size before the chip is reset or any size is written, so
+    // that a rejected call leaves the chip as it was.
+    for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
+        if (txsize) {
+            if (!wizchip_bufsize_ok(txsize[i])) {
                 return -1;
             }
-#elif  _WIZCHIP_ == W6300
-            if (tmp > 32) {
-                return -1;
-            }
-#else
-            if (tmp > 16) {
-                return -1;
-            }
-#endif
+            txsum += txsize[i];
         }
+        if (rxsize) {
+            if (!wizchip_bufsize_ok(rxsize[i])) {
+                return -1;
+            }
+            rxsum += rxsize[i];
+        }
+    }
+    //M20150601 : For integrating with W5300
+#if _WIZCHIP_ == W5300
+    // A side given as NULL keeps the reset sizes: 8KB per socket, 64KB.
+    if (!txsize) {
+        txsum = 64;
+    }
+    if (!rxsize) {
+        rxsum = 64;
+    }
+    if ((txsum % 8) || (rxsum % 8) || ((txsum + rxsum) > 128)) {
+        return -1;      // TX and RX share 128KB in 8KB blocks
+    }
+#else
+    if ((txsum > WIZCHIP_BUF_TOTAL_KB) || (rxsum > WIZCHIP_BUF_TOTAL_KB)) {
+        return -1;
+    }
 #endif
+
+    wizchip_sw_reset();
+#if _WIZCHIP_ == W5300
+    // MTYPER: one bit per 8KB block, TX blocks from the lowest bit. The reset
+    // value 0x00FF fits only a 64KB/64KB split, so it is set from the TX total.
+    setMTYPER((uint16_t)((1UL << (txsum / 8)) - 1));
+#endif
+
+    if (txsize) {
         for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
 #if _WIZCHIP_ < W5200	//2016.10.28 peter add condition for w5100
             j = 0;
@@ -728,42 +803,10 @@ int8_t wizchip_init(uint8_t* txsize, uint8_t* rxsize) {
     }
 
     if (rxsize) {
-        tmp = 0;
-#if _WIZCHIP_ == W5300
-        for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
-            if (rxsize[i] > 64) {
-                return -1;    //No use 64KB even if W5300 support max 64KB memory allocation
-            }
-            tmp += rxsize[i];
-            if (tmp > 128) {
-                return -1;
-            }
-        }
-        if (tmp % 8) {
-            return -1;
-        }
-#else
-        for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
-            tmp += rxsize[i];
-#if _WIZCHIP_ < W5200	//2016.10.28 peter add condition for w5100 and w5100s
-            if (tmp > 8) {
-                return -1;
-            }
-#elif  _WIZCHIP_ == W6300
-            if (tmp > 32) {
-                return -1;
-            }
-#else
-            if (tmp > 16) {
-                return -1;
-            }
-#endif
-        }
-#endif
         for (i = 0 ; i < _WIZCHIP_SOCK_NUM_; i++) {
 #if _WIZCHIP_ < W5200	// add condition for w5100
             j = 0;
-            while ((rxsize[i] >> j != 1) && (txsize[i] != 0)) {
+            while ((rxsize[i] >> j != 1) && (rxsize[i] != 0)) {
                 j++;
             }
             setSn_RXBUF_SIZE(i, j);
@@ -941,6 +984,10 @@ int8_t wizphy_getphylink(void) {
 #if (_PHY_IO_MODE_ == _PHY_IO_MODE_PHYCR_)
     return (getPHYSR() & PHYSR_LNK);
 #elif (_PHY_IO_MODE_ == _PHY_IO_MODE_MII_)
+    // The BMSR link bit latches low: the first read after a link loss
+    // reports it even when the link is up again. The second read gives
+    // the current state.
+    wiz_mdio_read(PHYRAR_BMSR);
     if (wiz_mdio_read(PHYRAR_BMSR) & BMSR_LINK_STATUS) {
         return PHY_LINK_ON;
     }
@@ -990,10 +1037,16 @@ int8_t wizphy_getphypmode(void) {
 
 #if _WIZCHIP_ == W5100S
 void wizphy_reset(void) {
+    uint32_t n = 0;
     uint16_t tmp = wiz_mdio_read(PHYMDIO_BMCR);
     tmp |= BMCR_RESET;
     wiz_mdio_write(PHYMDIO_BMCR, tmp);
-    while (wiz_mdio_read(PHYMDIO_BMCR)&BMCR_RESET) {}
+    /* bounded: a chip that does not answer may read the bit as set for ever (report v1.1) */
+    while (wiz_mdio_read(PHYMDIO_BMCR)&BMCR_RESET) {
+        if (wiz_mdio_timeout || ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT))) {
+            break;
+        }
+    }
 }
 
 void wizphy_setphyconf(wiz_PhyConf* phyconf) {
@@ -1152,13 +1205,13 @@ int8_t wizphy_setphypmode(uint8_t pmode) {
     }
     setPHYCFGR(tmp);
     wizphy_reset();
-    tmp = getPHYCFGR();
+    tmp = getPHYCFGR() & PHYCFGR_OPMDC_ALLA;    // the whole 3-bit operation mode field
     if (pmode == PHY_POWER_DOWN) {
-        if (tmp & PHYCFGR_OPMDC_PDOWN) {
+        if (tmp == PHYCFGR_OPMDC_PDOWN) {
             return 0;
         }
     } else {
-        if (tmp & PHYCFGR_OPMDC_ALLA) {
+        if (tmp == PHYCFGR_OPMDC_ALLA) {
             return 0;
         }
     }
@@ -1167,19 +1220,43 @@ int8_t wizphy_setphypmode(uint8_t pmode) {
 
 //teddy 240122
 #elif _WIZCHIP_ == W6100 || _WIZCHIP_ == W6300
+/* While the PHY lock (SYSR.PHYL) is set the chip ignores writes to PHYCR0 and
+   PHYCR1; MDIO writes are not affected (measured on W6300 silicon). The PHY
+   functions open the lock around their PHYCR writes and leave it as it was. */
+static uint8_t wizphy_unlock(void) {
+    uint8_t locked = (uint8_t)(getSYSR() & SYSR_PHYL);
+    if (locked) {
+        PHYUNLOCK();
+    }
+    return locked;
+}
+
+static void wizphy_relock(uint8_t locked) {
+    if (locked) {
+        PHYLOCK();
+    }
+}
+
 void wizphy_reset(void) {
 #if (_PHY_IO_MODE_ == _PHY_IO_MODE_PHYCR_)
     uint8_t tmp = getPHYCR1() | PHYCR1_RST;
-    PHYUNLOCK();
+    uint8_t locked = wizphy_unlock();
     setPHYCR1(tmp);
-    PHYLOCK();
+    wizphy_relock(locked);
 #elif (_PHY_IO_MODE_ == _PHY_IO_MODE_MII_)
+    uint32_t n = 0;
     wiz_mdio_write(PHYRAR_BMCR, wiz_mdio_read(PHYRAR_BMCR) | BMCR_RST);
-    while (wiz_mdio_read(PHYRAR_BMCR) & BMCR_RST);
+    /* bounded: a chip that does not answer may read the bit as set for ever (report v1.1) */
+    while (wiz_mdio_read(PHYRAR_BMCR) & BMCR_RST) {
+        if (wiz_mdio_timeout || ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT))) {
+            break;
+        }
+    }
 #endif
 }
 
 void wizphy_setphyconf(wiz_PhyConf* phyconf) {
+    uint8_t locked = wizphy_unlock();
 #if (_PHY_IO_MODE_ == _PHY_IO_MODE_PHYCR_)
     uint8_t tmp = 0;
     if (phyconf->mode == PHY_MODE_TE) {
@@ -1221,6 +1298,7 @@ void wizphy_setphyconf(wiz_PhyConf* phyconf) {
         wiz_mdio_write(PHYRAR_BMCR, tmp);
     }
 #endif
+    wizphy_relock(locked);
 }
 
 void wizphy_getphyconf(wiz_PhyConf* phyconf) {
@@ -1253,7 +1331,12 @@ void wizphy_getphystat(wiz_PhyConf* phyconf) {
     if (getPHYCR1() & PHYCR1_TE) {
         phyconf->mode = PHY_MODE_TE;
     } else {
+#if (_PHY_IO_MODE_ == _PHY_IO_MODE_MII_)
+        // PHYSR's mode field follows PHYCR0 only; in MII mode the mode is set in BMCR
+        phyconf->mode   = (wiz_mdio_read(PHYRAR_BMCR) & BMCR_ANE) ? PHY_MODE_AUTONEGO : PHY_MODE_MANUAL;
+#else
         phyconf->mode   = (tmp & (1 << 5))    ? PHY_MODE_MANUAL : PHY_MODE_AUTONEGO ;
+#endif
     }
     phyconf->speed  = (tmp & PHYSR_SPD) ? PHY_SPEED_10    : PHY_SPEED_100;
     phyconf->duplex = (tmp & PHYSR_DPX) ? PHY_DUPLEX_HALF : PHY_DUPLEX_FULL;
@@ -1262,12 +1345,15 @@ void wizphy_getphystat(wiz_PhyConf* phyconf) {
 void wizphy_setphypmode(uint8_t pmode) {
 #if (_PHY_IO_MODE_ == _PHY_IO_MODE_PHYCR_)
     uint8_t tmp = getPHYCR1();
+    uint8_t locked;
     if (pmode == PHY_POWER_DOWN) {
         tmp |= PHYCR1_PWDN;
     } else {
         tmp &= ~PHYCR1_PWDN;
     }
+    locked = wizphy_unlock();
     setPHYCR1(tmp);
+    wizphy_relock(locked);
 #elif (_PHY_IO_MODE_ == _PHY_IO_MODE_MII_)
     uint16_t tmp = 0;
     tmp = wiz_mdio_read(PHYRAR_BMCR);
@@ -1280,17 +1366,52 @@ void wizphy_setphypmode(uint8_t pmode) {
 #endif
 }
 
+/*
+    Starts a socketless command. A result still in SLIR (the end of a command
+    whose caller did not wait for it) was taken as this command's result, so it
+    is cleared first. SLIR_RA, set by any Router Advertisement the chip takes,
+    is left for wizchip_getprefix().
+*/
+static void wizchip_sl_start(uint8_t cmd) {
+    setSLIRCLR((uint8_t)~SLIR_RA);
+    setSLCR(cmd);
+}
+
+/*
+    Waits for a socketless command (report v1.1): SLCR is cleared when the chip
+    takes the command, and SLIR then shows the result or the chip's own timeout.
+    SLIR_RA is not a result: with it set, the wait used to end at once and the
+    command failed (W6300, SECURITY_FIX_IMPLEMENTATION.md chapter 26).
+    Returns SLIR, or 0 when the chip does not answer within WIZCHIP_WAIT_LIMIT
+    and WIZCHIP_SL_WAIT_LIMIT reads; every caller then reports failure (-1).
+*/
+static uint8_t wizchip_sl_wait(void) {
+    uint32_t n = 0;
+    uint8_t tmp;
+    while (getSLCR()) {
+        if ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT)) {
+            return 0;
+        }
+    }
+    n = 0;
+    while (((tmp = getSLIR()) & (uint8_t)~SLIR_RA) == 0x00) {
+        if ((WIZCHIP_SL_WAIT_LIMIT != 0) && (++n >= WIZCHIP_SL_WAIT_LIMIT)) {
+            return 0;
+        }
+    }
+    return tmp;
+}
+
 int8_t wizchip_arp(wiz_ARP* arp) {
     uint8_t tmp;
     if (arp->destinfo.len == 16) {
         setSLDIP6R(arp->destinfo.ip);
-        setSLCR(SLCR_ARP6);
+        wizchip_sl_start(SLCR_ARP6);
     } else {
         setSLDIP4R(arp->destinfo.ip);
-        setSLCR(SLCR_ARP4);
+        wizchip_sl_start(SLCR_ARP4);
     }
-    while (getSLCR());
-    while ((tmp = getSLIR()) == 0x00);
+    tmp = wizchip_sl_wait();
     setSLIRCLR(~SLIR_RA);
     if (tmp & (SLIR_ARP4 | SLIR_ARP6)) {
         getSLDHAR(arp->dha);
@@ -1305,13 +1426,12 @@ int8_t wizchip_ping(wiz_PING* ping) {
     setPINGSEQR(ping->seq);
     if (ping->destinfo.len == 16) {
         setSLDIP6R(ping->destinfo.ip);
-        setSLCR(SLCR_PING6);
+        wizchip_sl_start(SLCR_PING6);
     } else {
         setSLDIP4R(ping->destinfo.ip);
-        setSLCR(SLCR_PING4);
+        wizchip_sl_start(SLCR_PING4);
     }
-    while (getSLCR());
-    while ((tmp = getSLIR()) == 0x00);
+    tmp = wizchip_sl_wait();
     setSLIRCLR(~SLIR_RA);
     if (tmp & (SLIR_PING4 | SLIR_PING6)) {
         return 0;
@@ -1322,9 +1442,8 @@ int8_t wizchip_ping(wiz_PING* ping) {
 int8_t wizchip_dad(uint8_t* ipv6) {
     uint8_t tmp;
     setSLDIP6R(ipv6);
-    setSLCR(SLCR_NS);
-    while (getSLCR());
-    while ((tmp = getSLIR()) == 0x00);
+    wizchip_sl_start(SLCR_NS);
+    tmp = wizchip_sl_wait();
     setSLIRCLR(~SLIR_RA);
     if (tmp & SLIR_TOUT) {
         return 0;
@@ -1334,9 +1453,8 @@ int8_t wizchip_dad(uint8_t* ipv6) {
 
 int8_t wizchip_slaac(wiz_Prefix* prefix) {
     uint8_t tmp;
-    setSLCR(SLCR_RS);
-    while (getSLCR());
-    while ((tmp = getSLIR()) == 0x00);
+    wizchip_sl_start(SLCR_RS);
+    tmp = wizchip_sl_wait();
     setSLIRCLR(~SLIR_RA);
     if (tmp & SLIR_RS) {
         prefix->len = getPLR();
@@ -1351,9 +1469,8 @@ int8_t wizchip_slaac(wiz_Prefix* prefix) {
 
 int8_t wizchip_unsolicited(void) {
     uint8_t tmp;
-    setSLCR(SLCR_UNA);
-    while (getSLCR());
-    while ((tmp = getSLIR()) == 0x00);
+    wizchip_sl_start(SLCR_UNA);
+    tmp = wizchip_sl_wait();
     setSLIRCLR(~SLIR_RA);
     if (tmp & SLIR_TOUT) {
         return 0;
@@ -1486,10 +1603,12 @@ void wizchip_setnetmode(netmode_type netmode) {
 
 netmode_type wizchip_getnetmode(void) {
     uint32_t ret = 0;
-    ret = getNETMR();
-    ret = (ret << 8)  + getNETMR2();
-    ret = (ret << 16) + getNET4MR();
-    ret = (ret << 24) + getNET6MR();
+    // Same byte order as wizchip_setnetmode(): NETMR in bits 0-7, NETMR2 in
+    // 8-15, NET4MR in 16-23, NET6MR in 24-31.
+    ret = getNET6MR();
+    ret = (ret << 8) + getNET4MR();
+    ret = (ret << 8) + getNETMR2();
+    ret = (ret << 8) + getNETMR();
     return (netmode_type)ret;
 }
 

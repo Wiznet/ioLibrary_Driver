@@ -221,7 +221,7 @@ extern "C" {
 */
 
 /**
-    @brief Chip Identification Register address [RO] [0x6100]
+    @brief Chip Identification Register address [RO] [0x6300]
     @sa getCIDR()
 */
 #define _CIDR_               (_W6300_IO_BASE_ + (0x0000 << 8) + WIZCHIP_CREG_BLOCK)
@@ -4086,6 +4086,12 @@ void wiz_mdio_write(uint8_t phyregaddr, uint16_t var);
     @note In order to use it, You should define @ref _PHY_IO_MODE_ to @ref _PHY_IO_MODE_MII_.
 */
 uint16_t wiz_mdio_read(uint8_t phyregaddr);
+
+/**
+    @brief 1 when the last MDIO command did not complete within @ref WIZCHIP_WAIT_LIMIT reads.
+    @details The chip did not answer (report v1.1); the value read is then not valid.
+*/
+extern uint8_t wiz_mdio_timeout;
 /// @cond DOXY_APPLY_CODE
 #endif
 /// @endcond

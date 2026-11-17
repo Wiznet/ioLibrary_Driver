@@ -133,6 +133,7 @@ extern "C" {
 #define SOCKERR_TIMEOUT       (SOCK_ERROR - 13)    ///< Timeout occurred
 #define SOCKERR_DATALEN       (SOCK_ERROR - 14)    ///< Data length is zero or greater than buffer max size.
 #define SOCKERR_BUFFER        (SOCK_ERROR - 15)    ///< Socket buffer is not enough for data communication.
+#define SOCKERR_CHIPTIMEOUT   (SOCK_ERROR - 16)    ///< The chip did not take a command within @ref WIZCHIP_WAIT_LIMIT reads (chip not answering).
 
 #define SOCKFATAL_PACKLEN     (SOCK_FATAL - 1)     ///< Invalid packet length. Fatal Error.
 
@@ -283,6 +284,10 @@ extern "C" {
            @b Fail    :\n @ref SOCKERR_SOCKNUM     - Invalid socket number\n
                           @ref SOCKERR_SOCKMODE    - Not support socket mode as TCP, UDP, and so on. \n
                           @ref SOCKERR_SOCKFLAG    - Invaild socket flag.
+    @note W5100 and W5100S: a buffer size of 0 given to wizchip_init() still takes 1 KB,
+          and the buffers are laid out in socket order in 8 KB of TX and 8 KB of RX
+          memory. A socket whose buffer would lie past that memory (for example
+          sockets 1 to 3 with sizes {8, 0, 0, 0}) is not opened: @ref SOCKERR_SOCKNUM.
 */
 int8_t  socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag);
 
@@ -297,6 +302,17 @@ int8_t  socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag);
            @b Fail    : @ref SOCKERR_SOCKNUM - Invalid socket number
 */
 int8_t  close(uint8_t sn);
+
+/**
+    @ingroup WIZnet_socket_APIs
+    @brief A random local port for socket sn.
+    @details A port in 49152..65535 that no other open socket uses, from the library's random source
+             (@ref reg_wizchip_rand_cbfunc(), or rand() of the C library without one). The bundled
+             SNTP, TFTP and MQTT clients use it instead of a fixed port.
+    @param sn Socket number the port is for (its own current port does not count as used).
+    @return The port, or 0 when 8 tries found no free port (@ref socket() then picks one itself).
+*/
+uint16_t sock_random_port(uint8_t sn);
 
 /**
     @ingroup WIZnet_socket_APIs
@@ -332,7 +348,9 @@ int8_t  listen(uint8_t sn);
                        @ref SOCK_BUSY         - In non-block io mode, it returns immediately\n
     @note It is valid only in TCP client mode. \n
          In block io mode, it does not return until connection is completed. \n
-         In Non-block io mode(@ref SF_IO_NONBLOCK), it returns @ref SOCK_BUSY immediately.
+         In Non-block io mode(@ref SF_IO_NONBLOCK), it returns @ref SOCK_BUSY immediately. \n
+         If the peer closes the connection right after accepting it (SOCK_CLOSE_WAIT),
+         it returns @ref SOCK_OK: data sent before the close can still be read with recv().
 */
 //int8_t connect(uint8_t sn, uint8_t * addr, uint16_t port, uint8_t addrlen);
 
@@ -343,6 +361,8 @@ int8_t  listen(uint8_t sn);
     @note It is valid only in TCP server or client mode. \n
          In block io mode, it does not return until disconnection is completed. \n
          In Non-block io mode, it return @ref SOCK_BUSY immediately. \n
+         A socket without a connection (SOCK_INIT or SOCK_LISTEN) is closed at once
+         and @ref SOCK_OK is returned, in either io mode. \n
 
     @param sn Socket number. It should be <b>0 ~ @ref \_WIZCHIP_SOCK_NUM_</b>.
     @return @b Success :   @ref SOCK_OK \n
@@ -358,8 +378,11 @@ int8_t  disconnect(uint8_t sn);
     @brief	Send data to the connected peer in TCP socket.
     @details It is used to send outgoing data to the connected socket.
     @note    It is valid only in TCP server or client mode. It can't send data greater than socket buffer size. \n
-            In block io mode, It doesn't return until data send is completed - socket buffer size is greater than data. \n
-            In non-block io mode, It return @ref SOCK_BUSY immediately when socket buffer is not enough. \n
+            In block io mode, it waits until the previous send has completed (SEND_OK) and the socket buffer
+            has room for the data, gives the data to the chip and returns. It does not wait until the data
+            has been sent or acknowledged by the peer. \n
+            In non-block io mode, it returns @ref SOCK_BUSY immediately, without taking any data, when the
+            previous send has not completed or the socket buffer is not enough. Call it again with the same data. \n
     @param sn Socket number. It should be <b>0 ~ @ref \_WIZCHIP_SOCK_NUM_</b>.
     @param buf Pointer buffer containing data to be sent.
     @param len The byte length of data in buf.
@@ -369,7 +392,7 @@ int8_t  disconnect(uint8_t sn);
                             @ref SOCKERR_SOCKMODE 	- Invalid operation in the socket \n
                             @ref SOCKERR_SOCKNUM    - Invalid socket number \n
                             @ref SOCKERR_DATALEN    - zero data length \n
-                            @ref SOCK_BUSY          - Socket is busy.
+                            @ref SOCK_BUSY          - Socket is busy (non-block io mode only; no data was taken).
 */
 int32_t send(uint8_t sn, uint8_t * buf, uint16_t len);
 

@@ -90,9 +90,10 @@ uint8_t sock_remained_byte[_WIZCHIP_SOCK_NUM_] = {0,}; // set by wiz_recv_data()
       if((getSn_MR(sn) & 0x0F) != mode) return SOCKERR_SOCKMODE;  \
    }while(0);              \
 
+// The protocol is the low 4 bits of Sn_MR; the PPPoE mode (0x05) is not TCP.
 #define CHECK_TCPMODE()                                           \
    do{                                                            \
-      if((getSn_MR(sn) & 0x03) != 0x01) return SOCKERR_SOCKMODE;  \
+      if((getSn_MR(sn) & 0x0F) != Sn_MR_TCP) return SOCKERR_SOCKMODE;  \
    }while(0);
 
 #define CHECK_SOCKINIT()   \
@@ -106,6 +107,8 @@ uint8_t sock_remained_byte[_WIZCHIP_SOCK_NUM_] = {0,}; // set by wiz_recv_data()
    }while(0);              \
 //teddy 240122
 #if _WIZCHIP_ == W6100 || _WIZCHIP_ == W6300
+// TCP4, TCP6 and TCPD all have 01 in the low 2 bits of Sn_MR.
+#undef CHECK_TCPMODE
 #define CHECK_TCPMODE()                                           \
    do{                                                            \
       if((getSn_MR(sn) & 0x03) != 0x01) return SOCKERR_SOCKMODE;  \
@@ -136,6 +139,33 @@ uint8_t sock_remained_byte[_WIZCHIP_SOCK_NUM_] = {0,}; // set by wiz_recv_data()
 
 
 #endif
+
+/*
+    Waits on the chip (report v1.1). A chip that does not answer (bus fault,
+    chip held in reset) would keep Sn_CR non-zero, or Sn_SR as it is, for
+    ever. Both return 0, or -1 after WIZCHIP_WAIT_LIMIT reads; a limit of 0
+    keeps the unbounded wait.
+*/
+static int8_t wait_cmd(uint8_t sn) {
+    uint32_t n = 0;
+    while (getSn_CR(sn)) {
+        if ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Waits while Sn_SR is sr (is_sr = 1), or while it is not sr (is_sr = 0). */
+static int8_t wait_sr(uint8_t sn, uint8_t sr, uint8_t is_sr) {
+    uint32_t n = 0;
+    while ((uint8_t)(getSn_SR(sn) == sr) == is_sr) {
+        if ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT)) {
+            return -1;
+        }
+    }
+    return 0;
+}
 
 
 #if (_WIZCHIP_ > W5500)
@@ -201,12 +231,34 @@ inline uint8_t inline_CheckAddrlen_W6x00(void) {
 
 
 
+#if _WIZCHIP_ < W5200
+/* W5100, W5100S: the socket buffers are laid out one after the other in 8 KB
+   of TX and 8 KB of RX memory, and a size of 0 still takes 1 KB. With sizes
+   such as {8, 0, 0, 0} the buffers of the later sockets lie past that memory
+   (TX on top of socket 0's RX). Returns 1 if socket sn's buffers fit. */
+static uint8_t sock_buf_fits(uint8_t sn) {
+    uint8_t tmsr = WIZCHIP_READ(TMSR);      // 2 bits per socket: 1, 2, 4 or 8 KB
+    uint8_t rmsr = WIZCHIP_READ(RMSR);
+    uint8_t tx = 0, rx = 0, i;
+    for (i = 0; i <= sn; i++) {
+        tx = (uint8_t)(tx + (1 << ((tmsr >> (2 * i)) & 0x03)));
+        rx = (uint8_t)(rx + (1 << ((rmsr >> (2 * i)) & 0x03)));
+    }
+    return (uint8_t)((tx <= 8) && (rx <= 8));
+}
+#endif
+
 int8_t socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag) {
 
 #ifdef IPV6_AVAILABLE
     uint8_t taddr[16];
 #endif
     CHECK_SOCKNUM();
+#if _WIZCHIP_ < W5200
+    if (!sock_buf_fits(sn)) {
+        return SOCKERR_SOCKNUM;
+    }
+#endif
     switch (protocol & 0x0F) {
 #ifdef IPV6_AVAILABLE
     case Sn_MR_TCP4 :
@@ -324,7 +376,9 @@ int8_t socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag) {
             break;
         }
     }
-    close(sn);
+    if (close(sn) != SOCK_OK) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
     //M20150601
 #if _WIZCHIP_ == 5300
     setSn_MR(sn, ((uint16_t)(protocol | (flag & 0xF0))) | (((uint16_t)(flag & 0x02)) << 7));
@@ -342,14 +396,20 @@ int8_t socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag) {
     }
     setSn_PORTR(sn, port);
     setSn_CR(sn, Sn_CR_OPEN);
-    while (getSn_CR(sn));
+    if (wait_cmd(sn) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
     //A20150401 : For release the previous sock_io_mode
     sock_io_mode &= ~(1 << sn);
     //
 #ifndef IPV6_AVAILABLE
     sock_io_mode |= ((flag & SF_IO_NONBLOCK) << sn);
 #else
-    sock_io_mode |= ((flag & (SF_IO_NONBLOCK >> 3)) << sn);
+    // SF_IO_NONBLOCK is bit 3. Bit 0 (SF_FORCE_ARP) also selects non-blocking
+    // mode, as it did before, because existing code passes SOCK_IO_NONBLOCK (1).
+    if (flag & (SF_IO_NONBLOCK | SF_FORCE_ARP)) {
+        sock_io_mode |= (1 << sn);
+    }
 #endif
     sock_is_sending &= ~(1 << sn);
     sock_remained_size[sn] = 0;
@@ -357,11 +417,36 @@ int8_t socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag) {
     //sock_pack_info[sn] = 0;
     sock_pack_info[sn] = PACK_COMPLETED;//PACK_COMPLETED //TODO::need verify:LINAN 20250421
     //
-    while (getSn_SR(sn) == SOCK_CLOSED);
+    if (wait_sr(sn, SOCK_CLOSED, 1) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
     return (int8_t)sn;
 }
 
+uint16_t sock_random_port(uint8_t sn) {
+    uint8_t  tries, i;
+    uint16_t port;
+
+    for (tries = 0; tries < 8; tries++) {
+        port = (uint16_t)(49152u + (wizchip_rand16() & 0x3FFFu));
+        for (i = 0; i < _WIZCHIP_SOCK_NUM_; i++) {
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+            if ((i != sn) && (getSn_SR(i) != SOCK_CLOSED) && (getSn_PORTR(i) == port)) {
+#else
+            if ((i != sn) && (getSn_SR(i) != SOCK_CLOSED) && (getSn_PORT(i) == port)) {
+#endif
+                break;
+            }
+        }
+        if (i == _WIZCHIP_SOCK_NUM_) {
+            return port;
+        }
+    }
+    return 0;
+}
+
 int8_t close(uint8_t sn) {
+    int8_t r;
     CHECK_SOCKNUM();
     //A20160426 : Applied the erratum 1 of W5300
 #if   (_WIZCHIP_ == 5300)
@@ -382,14 +467,15 @@ int8_t close(uint8_t sn) {
         setSn_MR(sn, Sn_MR_UDP);
         setSn_PORTR(sn, 0x3000);
         setSn_CR(sn, Sn_CR_OPEN);
-        while (getSn_CR(sn) != 0);
-        while (getSn_SR(sn) != SOCK_UDP);
+        if ((wait_cmd(sn) != 0) || (wait_sr(sn, SOCK_UDP, 0) != 0)) {
+            return SOCKERR_CHIPTIMEOUT;
+        }
         sendto(sn, destip, 1, destip, 0x3000); // send the dummy data to an unknown destination(0.0.0.1).
     };
 #endif
     setSn_CR(sn, Sn_CR_CLOSE);
     /* wait to process the command... */
-    while (getSn_CR(sn));
+    r = wait_cmd(sn);
     /* clear all interrupt of SOCKETn. */
     setSn_IR(sn, 0xFF);
     //A20150401 : Release the sock_io_mode of socket n.
@@ -398,7 +484,10 @@ int8_t close(uint8_t sn) {
     sock_is_sending &= ~(1 << sn);
     sock_remained_size[sn] = 0;
     sock_pack_info[sn] = PACK_NONE;
-    while (getSn_SR(sn) != SOCK_CLOSED);
+    /* The library's own state is released even when the chip does not answer. */
+    if ((r != 0) || (wait_sr(sn, SOCK_CLOSED, 0) != 0)) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
     return SOCK_OK;
 }
 
@@ -407,7 +496,9 @@ int8_t listen(uint8_t sn) {
     CHECK_TCPMODE();
     CHECK_SOCKINIT();
     setSn_CR(sn, Sn_CR_LISTEN);
-    while (getSn_CR(sn));
+    if (wait_cmd(sn) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
     while (getSn_SR(sn) != SOCK_LISTEN) {
         close(sn);
         return SOCKERR_SOCKCLOSED;
@@ -471,14 +562,16 @@ static int8_t connect_IO_6(uint8_t sn, uint8_t * addr, uint16_t port, uint8_t ad
 #endif
             return SOCKERR_SOCKMODE;
     } else {       // addrlen=4, Sn_MR_TCP4(0001), Sn_MR_TCPD(1101)
-        if (getSn_MR(sn) == Sn_MR_TCP6) {
+        if ((getSn_MR(sn) & 0x0F) == Sn_MR_TCP6) {   // protocol bits only, flags ignored
             return SOCKERR_SOCKMODE;
         }
         setSn_DIPR(sn, addr);
         //setSn_DPORT(sn,port); //TODO::need verify:LINAN 20250421
         setSn_CR(sn, Sn_CR_CONNECT);
     }
-    while (getSn_CR(sn));
+    if (wait_cmd(sn) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
     if (sock_io_mode & (1 << sn)) {
         return SOCK_BUSY;
     }
@@ -491,18 +584,33 @@ static int8_t connect_IO_6(uint8_t sn, uint8_t * addr, uint16_t port, uint8_t ad
         if (getSn_SR(sn) == SOCK_CLOSED) {
             return SOCKERR_SOCKCLOSED;
         }
+        /* The connection was made and the peer has already closed its side.
+           CLOSE_WAIT does not change by itself, so stop waiting. Data sent
+           before the close can still be read with recv(). */
+        if (getSn_SR(sn) == SOCK_CLOSE_WAIT) {
+            return SOCK_OK;
+        }
     }
 
     return SOCK_OK;
 }
 
 int8_t disconnect(uint8_t sn) {
+    uint8_t sr;
     CHECK_SOCKNUM();
     CHECK_TCPMODE();
-    if (getSn_SR(sn) != SOCK_CLOSED) {
+    sr = getSn_SR(sn);
+    /* Without a connection (INIT, LISTEN) the chip ignores DISCON and the
+       wait below would never end, so the socket is just closed. */
+    if ((sr == SOCK_INIT) || (sr == SOCK_LISTEN)) {
+        return close(sn);       // SOCK_OK, or SOCKERR_CHIPTIMEOUT when the chip does not answer
+    }
+    if (sr != SOCK_CLOSED) {
         setSn_CR(sn, Sn_CR_DISCON);
         /* wait to process the command... */
-        while (getSn_CR(sn));
+        if (wait_cmd(sn) != 0) {
+            return SOCKERR_CHIPTIMEOUT;
+        }
         sock_is_sending &= ~(1 << sn);
         if (sock_io_mode & (1 << sn)) {
             return SOCK_BUSY;
@@ -528,15 +636,20 @@ int32_t send(uint8_t sn, uint8_t * buf, uint16_t len) {
     //CHECK_SOCKNUM();
     //CHECK_TCPMODE(Sn_MR_TCP4);
     /************/
+    CHECK_SOCKNUM();    // on every chip: sn selects registers and bit masks below
 #ifndef IPV6_AVAILABLE
-    CHECK_SOCKNUM();
     CHECK_SOCKMODE(Sn_MR_TCP);
     CHECK_SOCKDATA();
     tmp = getSn_SR(sn);
     if (tmp != SOCK_ESTABLISHED && tmp != SOCK_CLOSE_WAIT) {
         return SOCKERR_SOCKSTATUS;
     }
-    if (sock_is_sending & (1 << sn)) {
+    /*
+        The previous SEND must complete before new data is taken. A non-blocking
+        socket gets SOCK_BUSY; a blocking one waits for SEND_OK here, as the W6x00
+        path below does, instead of returning SOCK_BUSY (report v1.1).
+    */
+    while (sock_is_sending & (1 << sn)) {
         tmp = getSn_IR(sn);
         if (tmp & Sn_IR_SENDOK) {
             setSn_IR(sn, Sn_IR_SENDOK);
@@ -545,16 +658,29 @@ int32_t send(uint8_t sn, uint8_t * buf, uint16_t len) {
 #if _WIZCHIP_ == 5200
             if (getSn_TX_RD(sn) != sock_next_rd[sn]) {
                 setSn_CR(sn, Sn_CR_SEND);
-                while (getSn_CR(sn));
-                return SOCK_BUSY;
+                if (wait_cmd(sn) != 0) {
+                    return SOCKERR_CHIPTIMEOUT;
+                }
+                if (sock_io_mode & (1 << sn)) {
+                    return SOCK_BUSY;
+                }
+                continue;
             }
 #endif
             sock_is_sending &= ~(1 << sn);
         } else if (tmp & Sn_IR_TIMEOUT) {
             close(sn);
             return SOCKERR_TIMEOUT;
-        } else {
+        } else if (sock_io_mode & (1 << sn)) {
             return SOCK_BUSY;
+        } else {
+            tmp = getSn_SR(sn);
+            if ((tmp != SOCK_ESTABLISHED) && (tmp != SOCK_CLOSE_WAIT)) {
+                if (tmp == SOCK_CLOSED) {
+                    close(sn);
+                }
+                return SOCKERR_SOCKSTATUS;
+            }
         }
     }
 #endif
@@ -579,14 +705,12 @@ int32_t send(uint8_t sn, uint8_t * buf, uint16_t len) {
             break;
         }
     }
-    wiz_send_data(sn, buf, len);
-#if _WIZCHIP_ == 5200
-    sock_next_rd[sn] = getSn_TX_RD(sn) + len;
-#endif
-
-#if _WIZCHIP_ == 5300
-    setSn_TX_WRSR(sn, len);
-#endif
+    /*
+        W6x00 path: wait for the previous SEND before the data is written, so that
+        SOCK_BUSY always means that nothing was taken. Returning it after
+        wiz_send_data() left the data in the TX buffer, and the same data offered
+        again went out twice (N24).
+    */
     if (sock_is_sending & (1 << sn)) {
         while (!(getSn_IR(sn) & Sn_IR_SENDOK)) {
             tmp = getSn_SR(sn);
@@ -602,9 +726,19 @@ int32_t send(uint8_t sn, uint8_t * buf, uint16_t len) {
         }
         setSn_IR(sn, Sn_IR_SENDOK);
     }
+    wiz_send_data(sn, buf, len);
+#if _WIZCHIP_ == 5200
+    sock_next_rd[sn] = getSn_TX_RD(sn) + len;
+#endif
+
+#if _WIZCHIP_ == 5300
+    setSn_TX_WRSR(sn, len);
+#endif
     setSn_CR(sn, Sn_CR_SEND);
 
-    while (getSn_CR(sn));  // wait to process the command...
+    if (wait_cmd(sn) != 0) {   // wait to process the command...
+        return SOCKERR_CHIPTIMEOUT;
+    }
     sock_is_sending |= (1 << sn);
 
     return len;
@@ -733,7 +867,9 @@ int32_t recv(uint8_t sn, uint8_t * buf, uint16_t len) { //lihan
     if (recvsize != 0) {
         wiz_recv_data(sn, buf, recvsize);
         setSn_CR(sn, Sn_CR_RECV);
-        while (getSn_CR(sn));
+        if (wait_cmd(sn) != 0) {
+            return SOCKERR_CHIPTIMEOUT;
+        }
     }
     sock_remained_size[sn] -= recvsize;
     if (sock_remained_size[sn] != 0) {
@@ -754,7 +890,9 @@ int32_t recv(uint8_t sn, uint8_t * buf, uint16_t len) { //lihan
     }
     wiz_recv_data(sn, buf, len);
     setSn_CR(sn, Sn_CR_RECV);
-    while (getSn_CR(sn));
+    if (wait_cmd(sn) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
 #endif
 
     //M20150409 : Explicit Type Casting
@@ -798,13 +936,17 @@ static int32_t sendto_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * ad
     //   #if ( _WIZCHIP_ < 5200 )
     case Sn_MR_IPRAW:
     case Sn_MR_IPRAW6:
+#ifdef IPV6_AVAILABLE
+    case Sn_MR_UDP6:
+    case Sn_MR_UDPD:
+#endif
         break;
     //   #endif
     default:
         return SOCKERR_SOCKMODE;
     }
     tmp = getSn_MR(sn);
-    if (tmp != Sn_MR_MACRAW) {
+    if ((tmp & 0x0F) != Sn_MR_MACRAW) {     // protocol bits only, flags ignored
         if (addrlen == 16) {    // addrlen=16, Sn_MR_UDP6(1010), Sn_MR_UDPD(1110)), IPRAW6(1011)
 #ifdef IPV6_AVAILABLE
             if (tmp & 0x08) {
@@ -814,7 +956,7 @@ static int32_t sendto_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * ad
 #endif
                 return SOCKERR_SOCKMODE;
         } else if (addrlen == 4) { // addrlen=4, Sn_MR_UDP4(0010), Sn_MR_UDPD(1110), IPRAW4(0011)
-            if (tmp == Sn_MR_UDP6 || tmp == Sn_MR_IPRAW6) {
+            if (((tmp & 0x0F) == Sn_MR_UDP6) || ((tmp & 0x0F) == Sn_MR_IPRAW6)) {
                 return SOCKERR_SOCKMODE;
             }
             setSn_DIPR(sn, addr);
@@ -904,7 +1046,14 @@ static int32_t sendto_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * ad
     setSn_CR(sn, Sn_CR_SEND);
 #endif
     /* wait to process the command... */
-    while (getSn_CR(sn));
+    if (wait_cmd(sn) != 0) {
+#if _WIZCHIP_ < 5500   //M20150401 : for WIZCHIP Errata #4, #5 (ARP errata)
+        if (taddr) {
+            setSUBR((uint8_t*)&taddr);
+        }
+#endif
+        return SOCKERR_CHIPTIMEOUT;
+    }
     while (1) {
         tmp = getSn_IR(sn);
         if (tmp & Sn_IR_SENDOK) {
@@ -924,6 +1073,16 @@ static int32_t sendto_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * ad
             }
 #endif
             return SOCKERR_TIMEOUT;
+        }
+        /* A chip that reads as all zeros never sets SEND_OK or TIMEOUT; the socket
+           then reads as closed (report v1.1). */
+        else if (getSn_SR(sn) == SOCK_CLOSED) {
+#if _WIZCHIP_ < 5500   //M20150401 : for WIZCHIP Errata #4, #5 (ARP errata)
+            if (taddr) {
+                setSUBR((uint8_t*)&taddr);
+            }
+#endif
+            return SOCKERR_SOCKCLOSED;
         }
         ////////////
     }
@@ -982,6 +1141,10 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
     case Sn_MR_IPRAW:
     case Sn_MR_IPRAW6:
     case Sn_MR_MACRAW:
+#ifdef IPV6_AVAILABLE
+    case Sn_MR_UDP6:
+    case Sn_MR_UDPD:
+#endif
         break;
 #if ( _WIZCHIP_ < 5200 )
     case Sn_MR_PPPoE:
@@ -991,6 +1154,18 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
         return SOCKERR_SOCKMODE;
     }
     CHECK_SOCKDATA();
+#ifdef IPV6_AVAILABLE
+    // Checked before anything is read, so that a refused call leaves the
+    // receive buffer as it was.
+    if ((mr & 0x07) != Sn_MR_MACRAW) {
+        if ((addr == 0) || (addrlen == 0)) {
+            return SOCKERR_ARG;
+        }
+        if (((mr & 0x03) == 0x02) && (port == 0)) {   // UDP4, UDP6, UDPD
+            return SOCKERR_ARG;
+        }
+    }
+#endif
     if (sock_remained_size[sn] == 0) {
         while (1) {
             pack_len = getSn_RX_RSR(sn);
@@ -1016,41 +1191,79 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
         };
     }
 #ifdef IPV6_AVAILABLE
-    /* First read 2 bytes of PACKET INFO in SOCKETn RX buffer*/
-    wiz_recv_data(sn, head, 2);
+    if (sock_remained_size[sn] == 0) {
+        // A new datagram. It starts with PACKET INFO: 2 bytes of flags and
+        // length. UDP and IPRAW datagrams then carry the source address (4 or
+        // 16 bytes), UDP datagrams also the source port. These are read only
+        // here, so that one datagram can be read with several calls; the
+        // later calls return the rest of the data and leave addr, port and
+        // addrlen as they are. RECV follows each read, as the chip needs.
+        wiz_recv_data(sn, head, 2);
+        setSn_CR(sn, Sn_CR_RECV);
+        if (wait_cmd(sn) != 0) {
+            return SOCKERR_CHIPTIMEOUT;
+        }
+        if ((mr & 0x07) == Sn_MR_MACRAW) {
+            // The MACRAW length counts the 2 bytes of PACKET INFO.
+            pack_len = (uint16_t)(((uint16_t)head[0] << 8) + head[1]);
+            if ((pack_len < 2) || (pack_len - 2 > 1514)) {
+                close(sn);
+                return SOCKFATAL_PACKLEN;
+            }
+            pack_len -= 2;
+            sock_pack_info[sn] = PACK_FIRST;
+        } else {
+            pack_len = (uint16_t)(((uint16_t)(head[0] & 0x07) << 8) + head[1]);
+            sock_pack_info[sn] = (uint8_t)((head[0] & 0xF8) | PACK_FIRST);
+            *addrlen = (sock_pack_info[sn] & PACK_IPv6) ? 16 : 4;
+            wiz_recv_data(sn, addr, *addrlen);
+            setSn_CR(sn, Sn_CR_RECV);
+            if (wait_cmd(sn) != 0) {
+                return SOCKERR_CHIPTIMEOUT;
+            }
+            if ((mr & 0x03) == 0x02) {          // UDP4, UDP6, UDPD
+                wiz_recv_data(sn, head, 2);
+                *port = (uint16_t)(((uint16_t)head[0] << 8) + head[1]);
+                setSn_CR(sn, Sn_CR_RECV);
+                if (wait_cmd(sn) != 0) {
+                    return SOCKERR_CHIPTIMEOUT;
+                }
+            }
+        }
+        sock_remained_size[sn] = pack_len;
+    } else {
+        sock_pack_info[sn] &= (uint8_t)~(PACK_FIRST | PACK_REMAINED);
+    }
+    if (len < sock_remained_size[sn]) {
+        pack_len = len;
+    } else {
+        pack_len = sock_remained_size[sn];
+    }
+    wiz_recv_data(sn, buf, pack_len);
     setSn_CR(sn, Sn_CR_RECV);
-    while (getSn_CR(sn));
-    pack_len = head[0] & 0x07;
-    pack_len = (pack_len << 8) + head[1];
-#endif
+    /* wait to process the command... */
+    if (wait_cmd(sn) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
+    }
+    sock_remained_size[sn] -= pack_len;
+    if (sock_remained_size[sn] != 0) {
+        sock_pack_info[sn] |= PACK_REMAINED;
+    } else {
+        sock_pack_info[sn] |= PACK_COMPLETED;
+    }
+#else
     //D20150601 : Move it to bottom
     // sock_pack_info[sn] = PACK_COMPLETED;
     switch (mr & 0x07) {
     case Sn_MR_UDP4 :
     case Sn_MR_UDP6:
     case Sn_MR_UDPD:
-#ifdef IPV6_AVAILABLE
-        if (addr == 0) {
-            return SOCKERR_ARG;
-        }
-
-        sock_pack_info[sn] = head[0] & 0xF8;
-
-        if (sock_pack_info[sn] & PACK_IPv6) {
-            *addrlen = 16 ;
-        } else {
-            *addrlen = 4 ;
-        }
-        wiz_recv_data(sn, addr, *addrlen);
-        setSn_CR(sn, Sn_CR_RECV);
-
-        while (getSn_CR(sn));
-
-#else
         if (sock_remained_size[sn] == 0) {
             wiz_recv_data(sn, head, 8);
             setSn_CR(sn, Sn_CR_RECV);
-            while (getSn_CR(sn)) { }
+            if (wait_cmd(sn) != 0) {
+                return SOCKERR_CHIPTIMEOUT;
+            }
             // read peer's IP address, port number & packet length
             //A20150601 : For W5300
 #if _WIZCHIP_ == 5300
@@ -1097,15 +1310,14 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
         // Need to packet length check (default 1472)
         //
         wiz_recv_data(sn, buf, pack_len); // data copy.
-#endif
         break;
     case Sn_MR_MACRAW :
         if (sock_remained_size[sn] == 0) {
-#ifndef IPV6_AVAILABLE
             wiz_recv_data(sn, head, 2);
             setSn_CR(sn, Sn_CR_RECV);
-            while (getSn_CR(sn));
-#endif
+            if (wait_cmd(sn) != 0) {
+                return SOCKERR_CHIPTIMEOUT;
+            }
             // read peer's IP address, port number & packet length
             sock_remained_size[sn] = head[0];
             sock_remained_size[sn] = (sock_remained_size[sn] << 8) + head[1] - 2;
@@ -1133,10 +1345,11 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
     case Sn_MR_IPRAW6:
     case Sn_MR_IPRAW4 :
         if (sock_remained_size[sn] == 0) {
-#ifndef IPV6_AVAILABLE
             wiz_recv_data(sn, head, 6);
             setSn_CR(sn, Sn_CR_RECV);
-            while (getSn_CR(sn));
+            if (wait_cmd(sn) != 0) {
+                return SOCKERR_CHIPTIMEOUT;
+            }
             addr[0] = head[0];
             addr[1] = head[1];
             addr[2] = head[2];
@@ -1155,21 +1368,6 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
                 pack_len = sock_remained_size[sn];
             }
             wiz_recv_data(sn, buf, pack_len); // data copy.
-#else
-            if (*addr == 0) {
-                return SOCKERR_ARG;
-            }
-            sock_pack_info[sn] = head[0] & 0xF8;
-            if (sock_pack_info[sn] & PACK_IPv6) {
-                *addrlen = 16;
-            } else {
-                *addrlen = 4;
-            }
-            wiz_recv_data(sn, addr, *addrlen);
-            setSn_CR(sn, Sn_CR_RECV);
-            while (getSn_CR(sn));
-
-#endif
         }
         break;
     default:
@@ -1177,41 +1375,11 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
         sock_remained_size[sn] = pack_len;
         break;
     }
-#ifdef IPV6_AVAILABLE
-    sock_remained_size[sn] = pack_len;
-    sock_pack_info[sn] |= PACK_FIRST;
-    if ((getSn_MR(sn) & 0x03) == 0x02) { // Sn_MR_UDP4(0010), Sn_MR_UDP6(1010), Sn_MR_UDPD(1110)
-        /* Read port number of PACKET INFO in SOCKETn RX buffer */
-        if (port == 0) {
-            return SOCKERR_ARG;
-        }
-        wiz_recv_data(sn, head, 2);
-        *port = (((((uint16_t)head[0])) << 8) + head[1]);
-        setSn_CR(sn, Sn_CR_RECV);
-        while (getSn_CR(sn));
-    }
-
-    if (len < sock_remained_size[sn]) {
-        pack_len = len;
-    } else {
-        pack_len = sock_remained_size[sn];
-    }
-    wiz_recv_data(sn, buf, pack_len);
     setSn_CR(sn, Sn_CR_RECV);
     /* wait to process the command... */
-    while (getSn_CR(sn)) ;
-
-    sock_remained_size[sn] -= pack_len;
-    if (sock_remained_size[sn] != 0) {
-        sock_pack_info[sn] |= PACK_REMAINED;
-    } else {
-        sock_pack_info[sn] |= PACK_COMPLETED;
+    if (wait_cmd(sn) != 0) {
+        return SOCKERR_CHIPTIMEOUT;
     }
-
-#else
-    setSn_CR(sn, Sn_CR_RECV);
-    /* wait to process the command... */
-    while (getSn_CR(sn)) ;
     sock_remained_size[sn] -= pack_len;
     //M20150601 :
     //if(sock_remained_size[sn] != 0) sock_pack_info[sn] |= 0x01;
@@ -1361,8 +1529,9 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
     case SO_FLAG:
 #ifdef IPV6_AVAILABLE
         *(uint8_t*)arg = (getSn_MR(sn) & 0xF0) | (getSn_MR2(sn)) | ((uint8_t)(((sock_io_mode >> sn) & 0x0001) << 3));
-#endif
+#else
         *(uint8_t*)arg = getSn_MR(sn) & 0xF0;
+#endif
         break;
     case SO_TTL:
         *(uint8_t*) arg = getSn_TTL(sn);
@@ -1394,7 +1563,7 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
 #if  _WIZCHIP_ > 5200
     case SO_KEEPALIVEAUTO:
         CHECK_TCPMODE();
-        *(uint16_t*) arg = getSn_KPALVTR(sn);
+        *(uint8_t*) arg = getSn_KPALVTR(sn);    // 8-bit register; uint8_t as in setsockopt()
         break;
 #endif
     case SO_SENDBUF:
@@ -1415,7 +1584,7 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
         if (getSn_MR(sn) == SOCK_CLOSED) {
             return SOCKERR_SOCKSTATUS;
         }
-        if (getSn_MR(sn) & 0x01) {
+        if ((getSn_MR(sn) & 0x03) == 0x01) {   // TCP4, TCP6, TCPD
             *(uint16_t*)arg = getSn_RX_RSR(sn);
         } else {
             *(uint16_t*)arg = sock_remained_size[sn];
@@ -1425,7 +1594,7 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
         if (getSn_MR(sn) == SOCK_CLOSED) {
             return SOCKERR_SOCKSTATUS;
         }
-        if (getSn_MR(sn) & 0x01) {
+        if ((getSn_MR(sn) & 0x03) == 0x01) {   // TCP4, TCP6, TCPD
             return SOCKERR_SOCKMODE;
         } else {
             *(uint8_t*)arg = sock_pack_info[sn];
@@ -1436,7 +1605,7 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
         break;
 #else
     case SO_REMAINSIZE:
-        if (getSn_MR(sn) & Sn_MR_TCP) {
+        if ((getSn_MR(sn) & 0x0F) == Sn_MR_TCP) {
             *(uint16_t*)arg = getSn_RX_RSR(sn);
         } else {
             *(uint16_t*)arg = sock_remained_size[sn];
@@ -1445,7 +1614,7 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
     case SO_PACKINFO  :
         //CHECK_SOCKMODE(Sn_MR_TCP);
 #if _WIZCHIP_ != 5300
-        if ((getSn_MR(sn) == Sn_MR_TCP)) {
+        if ((getSn_MR(sn) & 0x0F) == Sn_MR_TCP) {
             return SOCKERR_SOCKMODE;
         }
 #endif
@@ -1463,6 +1632,8 @@ int8_t getsockopt(uint8_t sn, sockopt_type sotype, void* arg) {
 int16_t peeksockmsg(uint8_t sn, uint8_t* submsg, uint16_t subsize) {
     uint32_t rx_ptr = 0;
     uint16_t i = 0, sub_idx = 0;
+
+    CHECK_SOCKNUM();
 
     if ((getSn_RX_RSR(sn) > 0) && (subsize > 0)) {
         rx_ptr = ((uint32_t)getSn_RX_RD(sn) << 8)  + WIZCHIP_RXBUF_BLOCK(sn);

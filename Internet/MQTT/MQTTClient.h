@@ -79,6 +79,19 @@ typedef struct MessageData {
     MQTTString* topicName;
 } MessageData;
 
+/*
+    A message handler runs inside MQTTYield() (or MQTTRun()) on the client's
+    read buffer: md->topicName and md->message->payload point into it and are
+    valid only until the handler returns.
+
+    Inside a handler, publish only with QoS 0. MQTTPublish() with QoS 1 or 2,
+    MQTTSubscribe(), MQTTUnsubscribe() and MQTTYield() wait for the broker and
+    read the next packets into the same buffer: the message being handled is
+    overwritten, and messages that arrive meanwhile are handled inside this
+    handler, nested without a bound. With MQTT_TASK they also lock the client
+    mutex that is already held. Set a flag in the handler instead, and make
+    these calls after MQTTYield() returns.
+*/
 typedef void (*messageHandler)(MessageData*);
 
 typedef struct MQTTClient {
@@ -136,14 +149,28 @@ DLLExport int MQTTConnect(MQTTClient* client, MQTTPacket_connectData* options);
 DLLExport int MQTTPublish(MQTTClient* client, const char*, MQTTMessage*);
 
 /** MQTT Subscribe - send an MQTT subscribe packet and wait for suback before returning.
+    Each topic filter with a handler takes one of MAX_MESSAGE_HANDLERS handler
+    slots. Subscribing again to a filter that has a slot replaces its handler. When
+    every slot holds another filter, nothing is sent and FAILURE is returned.
+    A NULL messageHandler takes no slot: the filter's messages go to the default
+    message handler, and a handler the filter had is removed once the broker
+    accepts the subscription.
+    The client keeps the topicFilter pointer, not a copy: the string must stay
+    valid until MQTTUnsubscribe() for it, or MQTTClientInit(). With a NULL
+    messageHandler it is not kept.
     @param client - the client object to use
     @param topicFilter - the topic filter to subscribe to
-    @param message - the message to send
-    @return success code
+    @param qos - the requested QoS
+    @param messageHandler - called for each message whose topic matches topicFilter,
+           or NULL for the default message handler
+    @return 0 on success, 0x80 if the broker refused the subscription, FAILURE otherwise
 */
 DLLExport int MQTTSubscribe(MQTTClient* client, const char* topicFilter, enum QoS, messageHandler);
 
-/** MQTT Subscribe - send an MQTT unsubscribe packet and wait for unsuback before returning.
+/** MQTT Unsubscribe - send an MQTT unsubscribe packet and wait for unsuback before returning.
+    The handler of topicFilter is removed first, whatever the outcome, so the string
+    may be released after this call. Messages that still arrive for the filter go to
+    the default message handler.
     @param client - the client object to use
     @param topicFilter - the topic filter to unsubscribe from
     @return success code

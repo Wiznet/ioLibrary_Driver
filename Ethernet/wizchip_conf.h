@@ -352,6 +352,30 @@ typedef   int16_t   datasize_t;     ///< sent or received data size
 #define _WIZCHIP_SOCK_NUM_   4   ///< The count of independant socket of @b WIZCHIP
 #endif
 
+/**
+    @brief Bound, in register reads, for waits on the chip that normally end within microseconds.
+    @details The chip taking a command (Sn_CR, SLCR), Sn_SR changing after OPEN and CLOSE, and the
+             PHY reset bit clearing. When the chip does not answer (bus fault, chip held in reset),
+             the call returns an error (@ref SOCKERR_CHIPTIMEOUT, or -1 where the function reports
+             errors that way) instead of waiting for ever (report v1.1). The library has no time
+             base, so the bound counts reads: a read takes at least about 1 us on SPI, so the
+             default is at least about 0.1 s there and some ms on a parallel bus. 0 removes the bound.
+*/
+#ifndef WIZCHIP_WAIT_LIMIT
+#define WIZCHIP_WAIT_LIMIT      100000UL
+#endif
+
+/**
+    @brief Bound, in reads of SLIR, for the W6100/W6300 socketless commands to finish.
+    @details @ref wizchip_arp(), @ref wizchip_ping(), @ref wizchip_dad(), @ref wizchip_slaac() and
+             @ref wizchip_unsolicited() wait for an answer or the chip's own timeout (SLRTR, SLRCR),
+             which can take hundreds of ms. Raise this when SLRTR x (SLRCR + 1) is long and the bus
+             is fast. 0 removes the bound.
+*/
+#ifndef WIZCHIP_SL_WAIT_LIMIT
+#define WIZCHIP_SL_WAIT_LIMIT   10000000UL
+#endif
+
 
 /********************************************************
     WIZCHIP BASIC IF functions for SPI, SDIO, I2C , ETC.
@@ -862,6 +886,10 @@ void reg_wizchip_cris_cbfunc(void(*cris_en)(void), void(*cris_ex)(void));
 */
 void reg_wizchip_cs_cbfunc(void(*cs_sel)(void), void(*cs_desel)(void));
 
+// Register every callback the bus mode needs before the first call that
+// accesses the chip (wizchip_init(), ctlwizchip(), ctlnetwork(), ...). Until
+// then the SPI and QSPI callback slots do not hold usable functions.
+
 /**
     @brief Registers call back function for bus interface.
     @param bus_rb   : callback function to read byte data using system bus
@@ -873,6 +901,18 @@ void reg_wizchip_cs_cbfunc(void(*cs_sel)(void), void(*cs_desel)(void));
 //M20150601 : For integrating with W5300
 //void reg_wizchip_bus_cbfunc(uint8_t (*bus_rb)(uint32_t addr), void (*bus_wb)(uint32_t addr, uint8_t wb));
 void reg_wizchip_bus_cbfunc(iodata_t (*bus_rb)(uint32_t addr), void (*bus_wb)(uint32_t addr, iodata_t wb));
+
+/**
+    @brief Registers call back functions for buffer reads and writes on the bus interface.
+    @param busbuf_rb : callback function to read len units of @ref iodata_t from AddrSel
+    @param busbuf_wb : callback function to write len units of @ref iodata_t to AddrSel
+    @details addrinc is 1 when the address advances with each unit and 0 when it stays.
+             The W5100S, W6100 and W6300 bus drivers use these callbacks. If none are
+             registered, or either is NULL, the defaults wizchip_bus_read_buf() and
+             wizchip_bus_write_buf() are used; they go through the byte callbacks.
+*/
+void reg_wizchip_busbuf_cbfunc(void(*busbuf_rb)(uint32_t AddrSel, iodata_t* pBuf, int16_t len, uint8_t addrinc),
+                               void (*busbuf_wb)(uint32_t AddrSel, iodata_t* pBuf, int16_t len, uint8_t addrinc));
 
 /**
     @brief Registers call back function for SPI interface.
@@ -911,6 +951,33 @@ void reg_wizchip_spiburst_cbfunc(void (*spi_rb)(uint8_t* pBuf, uint16_t len), vo
     @note If you do not describe or register, null function is called.
 */
 void reg_wizchip_qspi_cbfunc(void (*qspi_rb)(uint8_t opcode, uint16_t addr, uint8_t* pBuf, uint16_t len), void (*qspi_wb)(uint8_t opcode, uint16_t addr, uint8_t* pBuf, uint16_t len));
+
+/**
+    @ingroup extra_functions
+    @brief Registers the random number source of the library.
+    @details The library takes random numbers for values that a spoofer must not guess: the DHCP
+             transaction ID (xid), the DNS query ID and source port (unless @ref reg_dns_rand_cbfunc()
+             registered a DNS-only source), the SNTP request nonce and local port, and the TFTP and
+             MQTT local ports. Register a function backed by a hardware RNG or a CSPRNG.
+             Without one (or with NULL), rand() of the C library is used. rand() is predictable:
+             its seed is fixed unless the application calls srand(), so every device then draws the
+             same values after start-up. It is NOT a security measure. Using rand() also advances
+             the application's own rand() sequence.
+    @param rand16 Function returning 16 random bits, or NULL for rand().
+*/
+void reg_wizchip_rand_cbfunc(uint16_t (*rand16)(void));
+
+/**
+    @ingroup extra_functions
+    @brief 16 random bits from the source registered with @ref reg_wizchip_rand_cbfunc() (rand() without one).
+*/
+uint16_t wizchip_rand16(void);
+
+/**
+    @ingroup extra_functions
+    @brief 32 random bits, from two calls of @ref wizchip_rand16().
+*/
+uint32_t wizchip_rand32(void);
 
 /**
     @ingroup extra_functions
@@ -967,6 +1034,12 @@ void   wizchip_sw_reset(void);
     @param rxsize Socket rx buffer sizes. If null, initialized the default size 2KB.
     @return 0 : succcess \n
           -1 : fail. Invalid buffer size
+    @note W5100 and W5100S: a size of 0 is accepted but still takes 1 KB. If the sizes
+          then add up to more than 8 KB, socket() refuses the sockets whose buffers lie
+          past the memory (for example sockets 1 to 3 with {8, 0, 0, 0}).
+    @note W5300: each total must be a multiple of 8 KB and TX + RX at most 128 KB; a side
+          given as NULL counts as its reset size, 64 KB. MTYPER is set from the TX total
+          (for example TX 96 KB: 0x0FFF), so uneven splits work without setting it.
 */
 int8_t wizchip_init(uint8_t* txsize, uint8_t* rxsize);
 
@@ -1051,6 +1124,8 @@ void wizphy_reset(void);                   ///< Reset phy. Vailid only in W5500
             through @ref _PHY_IO_MODE_PHYCR_ or @ref _PHY_IO_MODE_MII_.\n
     @param phyconf : @ref wiz_PhyConf
     @note The operation mode can be applied to Ethernet PHY after the Ethernet PHY is reset by @ref wizphy_reset().
+    @note W6100, W6300: the PHY lock (PHYLCKR) is opened for the PHYCR0/PHYCR1 writes and left
+          as it was, here and in wizphy_reset() and wizphy_setphypmode().
     @sa ctlwizchip(), CW_SET_PHYCONF, CW_GET_PHYCONF, CW_GET_PHYSTATUS, CW_RESET_PHY
     @sa _PHY_IO_MODE_, wizphy_getphyconf(), wizphy_getphystatus(), wizphy_reset()
 */
@@ -1074,6 +1149,8 @@ void wizphy_getphyconf(wiz_PhyConf* phyconf);
     @brief Get the real PHY operation status when link is established.
     @details @ref wizphy_getphystatus() gets a operation mode of the integrated Ethernet PHY. \n
     @param phyconf : @ref wiz_PhyConf
+    @note W6100, W6300: speed and duplex are the ones the PHY runs with (PHYSR); the mode
+          is the configured one (BMCR in MII mode, PHYCR0 in PHYCR mode, or TE).
     @sa ctlwizchip(), CW_GET_PHYSTATUS, CW_GET_PHYCONF, CW_SET_PHYCONF
     @sa wizphy_setphyconf(), wizphy_getphyconf()
 */

@@ -13,6 +13,8 @@
     Contributors:
       Allan Stockdill-Mander/Ian Craggs - initial API and implementation and/or initial documentation
  *******************************************************************************/
+#include <string.h>
+
 #include "MQTTClient.h"
 
 static void NewMessageData(MessageData* md, MQTTString* aTopicName, MQTTMessage* aMessage) {
@@ -31,7 +33,7 @@ static int sendPacket(MQTTClient* c, int length, Timer* timer) {
         sent = 0;
 
     while (sent < length && !TimerIsExpired(timer)) {
-        rc = c->ipstack->mqttwrite(c->ipstack, &c->buf[sent], length, TimerLeftMS(timer));
+        rc = c->ipstack->mqttwrite(c->ipstack, &c->buf[sent], length - sent, TimerLeftMS(timer));
         if (rc < 0) { // there was an error writing the data
             break;
         }
@@ -71,7 +73,29 @@ void MQTTClientInit(MQTTClient* c, Network* network, unsigned int command_timeou
 }
 
 
-static int decodePacket(MQTTClient* c, int* value, int timeout) {
+/*
+    Reads len bytes, waiting for them until timer expires. Returns 1 when all
+    of them were read, 0 when the connection failed or they did not arrive.
+*/
+static int readAll(MQTTClient* c, unsigned char* buf, int len, Timer* timer) {
+    int got = 0, rc;
+
+    while (got < len) {
+        rc = c->ipstack->mqttread(c->ipstack, buf + got, len - got, TimerLeftMS(timer));
+        if (rc < 0) {
+            return 0;
+        }
+        got += rc;
+        if ((got < len) && TimerIsExpired(timer)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+/* Returns the number of length bytes read, or MQTTPACKET_READ_ERROR. */
+static int decodePacket(MQTTClient* c, int* value, Timer* timer) {
     unsigned char i;
     int multiplier = 1;
     int len = 0;
@@ -79,14 +103,12 @@ static int decodePacket(MQTTClient* c, int* value, int timeout) {
 
     *value = 0;
     do {
-        int rc = MQTTPACKET_READ_ERROR;
-
         if (++len > MAX_NO_OF_REMAINING_LENGTH_BYTES) {
-            rc = MQTTPACKET_READ_ERROR; /* bad data */
+            len = MQTTPACKET_READ_ERROR; /* bad data */
             goto exit;
         }
-        rc = c->ipstack->mqttread(c->ipstack, &i, 1, timeout);
-        if (rc != 1) {
+        if (!readAll(c, &i, 1, timer)) {
+            len = MQTTPACKET_READ_ERROR;
             goto exit;
         }
         *value += (i & 127) * multiplier;
@@ -97,24 +119,50 @@ exit:
 }
 
 
+/*
+    Reads one packet into readbuf. Returns its type, 0 when nothing has been
+    received, FAILURE when the connection failed or the packet did not arrive
+    whole, or BUFFER_OVERFLOW when it does not fit in readbuf. After a negative
+    value the stream can no longer be parsed.
+*/
 static int readPacket(MQTTClient* c, Timer* timer) {
     int rc = FAILURE;
     MQTTHeader header = {0};
     int len = 0;
     int rem_len = 0;
+    Timer rest;
 
-    /* 1. read the header byte.  This has the packet type in it */
-    if (c->ipstack->mqttread(c->ipstack, c->readbuf, 1, TimerLeftMS(timer)) != 1) {
+    if (c->readbuf_size < 2) {
+        rc = BUFFER_OVERFLOW;
         goto exit;
     }
 
-    len = 1;
+    /* 1. read the header byte.  This has the packet type in it */
+    rc = c->ipstack->mqttread(c->ipstack, c->readbuf, 1, TimerLeftMS(timer));
+    if (rc != 1) {
+        rc = (rc < 0) ? FAILURE : 0;
+        goto exit;
+    }
+
+    /* the rest of the packet follows: wait for it up to the command timeout */
+    TimerInit(&rest);
+    TimerCountdownMS(&rest, c->command_timeout_ms);
+
     /* 2. read the remaining length.  This is variable in itself */
-    decodePacket(c, &rem_len, TimerLeftMS(timer));
-    len += MQTTPacket_encode(c->readbuf + 1, rem_len); /* put the original remaining length back into the buffer */
+    if (decodePacket(c, &rem_len, &rest) < 0) {
+        rc = FAILURE;
+        goto exit;
+    }
+    len = 1 + ((rem_len < 128) ? 1 : ((rem_len < 16384) ? 2 : ((rem_len < 2097152) ? 3 : 4)));
+    if ((size_t)len + (size_t)rem_len > c->readbuf_size) {
+        rc = BUFFER_OVERFLOW;
+        goto exit;
+    }
+    len = 1 + MQTTPacket_encode(c->readbuf + 1, rem_len); /* put the original remaining length back into the buffer */
 
     /* 3. read the rest of the buffer using a callback to supply the rest of the data */
-    if (rem_len > 0 && (c->ipstack->mqttread(c->ipstack, c->readbuf + len, rem_len, TimerLeftMS(timer)) != rem_len)) {
+    if ((rem_len > 0) && !readAll(c, c->readbuf + len, rem_len, &rest)) {
+        rc = FAILURE;
         goto exit;
     }
 
@@ -122,6 +170,40 @@ static int readPacket(MQTTClient* c, Timer* timer) {
     rc = header.bits.type;
 exit:
     return rc;
+}
+
+
+/*
+    The handler slot for topicFilter: the slot that already holds the same
+    filter, else a free one; -1 when every slot holds another filter.
+*/
+static int findHandlerSlot(MQTTClient* c, const char* topicFilter) {
+    int i, slot = -1;
+
+    for (i = 0; i < MAX_MESSAGE_HANDLERS; ++i) {
+        if (c->messageHandlers[i].topicFilter == 0) {
+            if (slot < 0) {
+                slot = i;
+            }
+        } else if (strcmp(c->messageHandlers[i].topicFilter, topicFilter) == 0) {
+            return i;
+        }
+    }
+    return slot;
+}
+
+/* Empties the slot that holds topicFilter, if any: its messages then go to
+   the default handler, and the client no longer reads topicFilter. */
+static void removeHandler(MQTTClient* c, const char* topicFilter) {
+    int i;
+
+    for (i = 0; i < MAX_MESSAGE_HANDLERS; ++i) {
+        if ((c->messageHandlers[i].topicFilter != 0) &&
+                (strcmp(c->messageHandlers[i].topicFilter, topicFilter) == 0)) {
+            c->messageHandlers[i].topicFilter = 0;
+            c->messageHandlers[i].fp = NULL;
+        }
+    }
 }
 
 
@@ -185,16 +267,18 @@ int deliverMessage(MQTTClient* c, MQTTString* topicName, MQTTMessage* message) {
 }
 
 
+/* Returns FAILURE when no PINGRESP came within the keepalive interval. */
 int keepalive(MQTTClient* c) {
-    int rc = FAILURE;
+    int rc = SUCCESSS;
 
     if (c->keepAliveInterval == 0) {
-        rc = SUCCESSS;
         goto exit;
     }
 
     if (TimerIsExpired(&c->ping_timer)) {
-        if (!c->ping_outstanding) {
+        if (c->ping_outstanding) {
+            rc = FAILURE;
+        } else {
             Timer timer;
             TimerInit(&timer);
             TimerCountdownMS(&timer, 1000);
@@ -210,26 +294,52 @@ exit:
 }
 
 
+/*
+    Ends the session after a failure: the connection is gone or its stream can
+    no longer be parsed. The application connects again.
+*/
+static void closeSession(MQTTClient* c) {
+    c->ping_outstanding = 0;
+    c->isconnected = 0;
+    if (c->ipstack->disconnect != NULL) {
+        c->ipstack->disconnect(c->ipstack);
+    }
+}
+
+
+/*
+    Handles at most one received packet and the keepalive. Returns the packet
+    type, 0 when nothing was received, or a negative value on a failure, which
+    ends the session.
+*/
 int cycle(MQTTClient* c, Timer* timer) {
     // read the socket, see what work is due
-    unsigned short packet_type = readPacket(c, timer);
+    int packet_type = readPacket(c, timer);
 
     int len = 0,
         rc = SUCCESSS;
+    Timer ack_timer;    // acknowledgements get the command timeout, not what is left of timer
+
+    TimerInit(&ack_timer);
+    TimerCountdownMS(&ack_timer, c->command_timeout_ms);
 
     switch (packet_type) {
+    case 0:     /* nothing received */
     case CONNACK:
     case PUBACK:
     case SUBACK:
+    case UNSUBACK:
         break;
     case PUBLISH: {
-        MQTTString topicName;
+        MQTTString topicName = MQTTString_initializer;
         MQTTMessage msg;
         int intQoS;
+        int payloadlen;
         if (MQTTDeserialize_publish(&msg.dup, &intQoS, &msg.retained, &msg.id, &topicName,
-                                    (unsigned char * *)&msg.payload, (int *)&msg.payloadlen, c->readbuf, c->readbuf_size) != 1) {
+                                    (unsigned char * *)&msg.payload, &payloadlen, c->readbuf, c->readbuf_size) != 1) {
             goto exit;
         }
+        msg.payloadlen = (size_t)payloadlen;
         msg.qos = (enum QoS)intQoS;
         deliverMessage(c, &topicName, &msg);
         if (msg.qos != QOS0) {
@@ -241,7 +351,7 @@ int cycle(MQTTClient* c, Timer* timer) {
             if (len <= 0) {
                 rc = FAILURE;
             } else {
-                rc = sendPacket(c, len, timer);
+                rc = sendPacket(c, len, &ack_timer);
             }
             if (rc == FAILURE) {
                 goto exit;    // there was a problem
@@ -249,14 +359,15 @@ int cycle(MQTTClient* c, Timer* timer) {
         }
         break;
     }
-    case PUBREC: {
+    case PUBREC:
+    case PUBREL: {
         unsigned short mypacketid;
         unsigned char dup, type;
         if (MQTTDeserialize_ack(&type, &dup, &mypacketid, c->readbuf, c->readbuf_size) != 1) {
             rc = FAILURE;
-        } else if ((len = MQTTSerialize_ack(c->buf, c->buf_size, PUBREL, 0, mypacketid)) <= 0) {
+        } else if ((len = MQTTSerialize_ack(c->buf, c->buf_size, (packet_type == PUBREC) ? PUBREL : PUBCOMP, 0, mypacketid)) <= 0) {
             rc = FAILURE;
-        } else if ((rc = sendPacket(c, len, timer)) != SUCCESSS) { // send the PUBREL packet
+        } else if ((rc = sendPacket(c, len, &ack_timer)) != SUCCESSS) { // send the PUBREL or PUBCOMP packet
             rc = FAILURE;    // there was a problem
         }
         if (rc == FAILURE) {
@@ -269,16 +380,31 @@ int cycle(MQTTClient* c, Timer* timer) {
     case PINGRESP:
         c->ping_outstanding = 0;
         break;
+    default:
+        /* the connection failed, the packet did not arrive whole or did not
+           fit, or the broker sent a packet that a client never receives */
+        rc = FAILURE;
+        goto exit;
     }
-    keepalive(c);
+    if (keepalive(c) != SUCCESSS) {
+        rc = FAILURE;   /* no PINGRESP within the keepalive interval */
+    }
 exit:
     if (rc == SUCCESSS) {
         rc = packet_type;
+    } else if (c->isconnected) {
+        closeSession(c);
     }
     return rc;
 }
 
 
+/*
+    Handles what has been received. Returns at once when nothing has; once a
+    packet has started, waits up to command_timeout_ms for its rest. Returns
+    FAILURE when the session ended (connection lost, stream error, or no
+    PINGRESP), after which the application connects again.
+*/
 int MQTTYield(MQTTClient* c, int timeout_ms) {
     int rc = SUCCESSS;
     Timer timer;
@@ -286,7 +412,7 @@ int MQTTYield(MQTTClient* c, int timeout_ms) {
     TimerInit(&timer);
     TimerCountdownMS(&timer, timeout_ms);
 
-    if (cycle(c, &timer) == FAILURE) {
+    if (cycle(c, &timer) < 0) {
         rc = FAILURE;
     }
 
@@ -327,7 +453,8 @@ int waitfor(MQTTClient* c, int packet_type, Timer* timer) {
         if (TimerIsExpired(timer)) {
             break;    // we timed out
         }
-    } while ((rc = cycle(c, timer)) != packet_type);
+        rc = cycle(c, timer);
+    } while ((rc != packet_type) && (rc >= 0));
 
     return rc;
 }
@@ -354,6 +481,7 @@ int MQTTConnect(MQTTClient* c, MQTTPacket_connectData* options) {
     }
 
     c->keepAliveInterval = options->keepAliveInterval;
+    c->ping_outstanding = 0;
     TimerCountdown(&c->ping_timer, c->keepAliveInterval);
     if ((len = MQTTSerialize_connect(c->buf, c->buf_size, options)) <= 0) {
         goto exit;
@@ -401,7 +529,13 @@ int MQTTSubscribe(MQTTClient* c, const char* topicFilter, enum QoS qos, messageH
 #if defined(MQTT_TASK)
     MutexLock(&c->mutex);
 #endif
-    if (!c->isconnected) {
+    if (!c->isconnected || (topicFilter == NULL)) {
+        goto exit;
+    }
+    // Without a free handler slot the broker would send messages that no
+    // handler gets, so the subscription is not sent at all. A subscription
+    // without a handler needs no slot: its messages go to the default handler.
+    if ((messageHandler != NULL) && (findHandlerSlot(c, topicFilter) < 0)) {
         goto exit;
     }
 
@@ -419,17 +553,22 @@ int MQTTSubscribe(MQTTClient* c, const char* topicFilter, enum QoS qos, messageH
     if (waitfor(c, SUBACK, &timer) == SUBACK) {    // wait for suback
         int count = 0, grantedQoS = -1;
         unsigned short mypacketid;
-        if (MQTTDeserialize_suback(&mypacketid, 1, &count, &grantedQoS, c->readbuf, c->readbuf_size) == 1) {
-            rc = grantedQoS;    // 0, 1, 2 or 0x80
+        rc = FAILURE;
+        if ((MQTTDeserialize_suback(&mypacketid, 1, &count, &grantedQoS, c->readbuf, c->readbuf_size) == 1) && (count == 1)) {
+            rc = (unsigned char)grantedQoS;    // 0, 1, 2 or 0x80
         }
-        if (rc != 0x80) {
-            int i;
-            for (i = 0; i < MAX_MESSAGE_HANDLERS; ++i) {
-                if (c->messageHandlers[i].topicFilter == 0) {
+        if ((rc != FAILURE) && (rc != 0x80)) {
+            if (messageHandler == NULL) {
+                removeHandler(c, topicFilter);           // a handler the filter had is removed
+                rc = 0;
+            } else {
+                int i = findHandlerSlot(c, topicFilter);     // the same filter gets its new handler
+                if (i >= 0) {
                     c->messageHandlers[i].topicFilter = topicFilter;
                     c->messageHandlers[i].fp = messageHandler;
                     rc = 0;
-                    break;
+                } else {
+                    rc = FAILURE;
                 }
             }
         }
@@ -455,6 +594,13 @@ int MQTTUnsubscribe(MQTTClient* c, const char* topicFilter) {
 #if defined(MQTT_TASK)
     MutexLock(&c->mutex);
 #endif
+    if (topicFilter == NULL) {
+        goto exit;
+    }
+    // The handler goes first, whatever happens to the request, so that the
+    // client no longer reads topicFilter and the application may release it.
+    // Messages that still arrive for the filter go to the default handler.
+    removeHandler(c, topicFilter);
     if (!c->isconnected) {
         goto exit;
     }
@@ -471,9 +617,7 @@ int MQTTUnsubscribe(MQTTClient* c, const char* topicFilter) {
 
     if (waitfor(c, UNSUBACK, &timer) == UNSUBACK) {
         unsigned short mypacketid;  // should be the same as the packetid above
-        if (MQTTDeserialize_unsuback(&mypacketid, c->readbuf, c->readbuf_size) == 1) {
-            rc = 0;
-        }
+        rc = (MQTTDeserialize_unsuback(&mypacketid, c->readbuf, c->readbuf_size) == 1) ? 0 : FAILURE;
     } else {
         rc = FAILURE;
     }

@@ -60,7 +60,6 @@
 #endif
 
 #define	INITRTT		2000L	/* Initial smoothed response time */
-#define	MAXCNAME	   (MAX_DOMAIN_NAME + (MAX_DOMAIN_NAME>>1))	   /* Maximum amount of cname recursion */
 
 #define	TYPE_A		1	   /* Host address */
 #define	TYPE_NS		2	   /* Name server */
@@ -118,8 +117,27 @@ uint8_t* pDNSMSG;       // DNS message buffer
 uint8_t  DNS_SOCKET;    // SOCKET number for DNS
 uint16_t DNS_MSGID;     // DNS message ID
 
-uint32_t dns_1s_tick;   // for timout of DNS processing
+volatile uint32_t dns_1s_tick;   // for timout of DNS processing; DNS_time_handler() is usually called from a timer interrupt
 static uint8_t retry_count;
+
+/* Size of the fixed DNS header */
+#define DNS_HDR_LEN         12
+/* Compression pointers followed at most while reading one name */
+#define DNS_MAX_PTR_JUMPS   16
+/* Longest host name accepted for a query, in characters without a trailing
+   dot: 253 characters make the 255-octet wire limit of RFC 1035 */
+#define DNS_NAME_TEXT_MAX   253
+/* parseDNSMSG(): the message is not the reply to the current query */
+#define DNS_PARSE_IGNORE    (-2)
+
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+#define DNS_GET_LOCAL_PORT(sn)  getSn_PORTR(sn)
+#else
+#define DNS_GET_LOCAL_PORT(sn)  getSn_PORT(sn)
+#endif
+
+/* Optional source of transaction IDs and source ports, see reg_dns_rand_cbfunc() */
+static uint16_t (*dns_rand16)(void) = 0;
 
 /* converts uint16_t from network buffer to a host byte order integer. */
 uint16_t get16(uint8_t * s) {
@@ -136,356 +154,246 @@ uint8_t * put16(uint8_t * s, uint16_t i) {
     return s;
 }
 
+static uint16_t dns_rd16(const uint8_t * p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+/* ASCII-only lower case, independent of the C locale. */
+static char dns_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
 
 /*
-                CONVERT A DOMAIN NAME TO THE HUMAN-READABLE FORM
+                WALK A DOMAIN NAME
 
-    Description : This function converts a compressed domain name to the human-readable form
-    Arguments   : msg        - is a pointer to the reply message
-                 compressed - is a pointer to the domain name in reply message.
-                 buf        - is a pointer to the buffer for the human-readable form name.
-                 len        - is the MAX. size of buffer.
-    Returns     : the length of compressed message
+    Description : Walks the (possibly compressed) domain name that starts at
+                  offset 'off' of a message of 'msglen' bytes. Nothing is read
+                  outside msg[0 .. msglen-1].
+                  A compression pointer must point into the message body and
+                  before the previous jump target, so targets strictly decrease
+                  and a name cannot loop. At most DNS_MAX_PTR_JUMPS pointers are
+                  followed and the name may be at most 255 octets long.
+                  If 'qname' is not NULL, '*match' is set to 1 when the name
+                  equals the dotted text 'qname' (ASCII case-insensitive, one
+                  trailing dot in 'qname' ignored) and to 0 otherwise.
+    Returns     : the offset just past the name as stored at 'off' (after its
+                  zero label or its first pointer), or -1 if it is malformed.
 */
-int parse_name(uint8_t * msg, uint8_t * compressed, char * buf, int16_t len) {
-    uint16_t slen;		/* Length of current segment */
-    uint8_t * cp;
-    int clen = 0;		/* Total length of compressed name */
-    int indirect = 0;	/* Set if indirection encountered */
-    int nseg = 0;		/* Total number of segments in name */
-
-    cp = compressed;
+static int32_t dns_walk_name(const uint8_t * msg, uint16_t msglen, uint16_t off,
+                             const char * qname, uint8_t * match) {
+    uint32_t pos = off;
+    uint32_t limit = msglen;    /* the next pointer must point below this */
+    int32_t  next = -1;
+    uint16_t wire = 0;          /* octets of the labels read so far */
+    uint8_t  jumps = 0;
+    uint8_t  same = 1;
+    uint16_t qi = 0;            /* position in qname */
 
     for (;;) {
-        slen = *cp++;	/* Length of this segment */
+        uint8_t lab;
 
-        if (!indirect) {
-            clen++;
-        }
-
-        if ((slen & 0xc0) == 0xc0) {
-            if (!indirect) {
-                clen++;
-            }
-            indirect = 1;
-            /* Follow indirection */
-            cp = &msg[((slen & 0x3f) << 8) + *cp];
-            slen = *cp++;
-        }
-
-        if (slen == 0) {	/* zero length == all done */
-            break;
-        }
-
-        len -= slen + 1;
-
-        if (len < 0) {
+        if (pos >= msglen) {
             return -1;
         }
-
-        if (!indirect) {
-            clen += slen;
+        lab = msg[pos];
+        if ((lab & 0xC0) == 0xC0) {
+            uint32_t ptr;
+            if (pos + 1 >= msglen) {
+                return -1;
+            }
+            ptr = ((uint32_t)(lab & 0x3F) << 8) | msg[pos + 1];
+            if (next < 0) {
+                next = (int32_t)(pos + 2);
+            }
+            if (ptr < DNS_HDR_LEN || ptr >= pos || ptr >= limit || ++jumps > DNS_MAX_PTR_JUMPS) {
+                return -1;
+            }
+            limit = ptr;
+            pos = ptr;
+            continue;
         }
-
-        while (slen-- != 0) {
-            *buf++ = (char) * cp++;
+        if (lab & 0xC0) {
+            return -1;          /* label types 0x40 and 0x80 are not defined */
         }
-        *buf++ = '.';
-        nseg++;
+        if (lab == 0) {
+            if (next < 0) {
+                next = (int32_t)(pos + 1);
+            }
+            break;
+        }
+        if (pos + 1 + lab > msglen) {
+            return -1;
+        }
+        wire = (uint16_t)(wire + lab + 1);
+        if (wire > 254) {       /* 255 octets including the zero label */
+            return -1;
+        }
+        if (qname && same) {
+            uint8_t k;
+            for (k = 0; k < lab; k++) {
+                char c = qname[qi + k];
+                if (c == '\0' || c == '.' || dns_lower(c) != dns_lower((char)msg[pos + 1 + k])) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same) {
+                qi = (uint16_t)(qi + lab);
+                if (qname[qi] == '.') {
+                    qi++;
+                } else if (qname[qi] != '\0') {
+                    same = 0;
+                }
+            }
+        }
+        pos += 1u + lab;
     }
-
-    if (nseg == 0) {
-        /* Root name; represent as single dot */
-        *buf++ = '.';
-        len--;
+    if (qname) {
+        *match = (uint8_t)(same && qname[qi] == '\0');
     }
-
-    *buf++ = '\0';
-    len--;
-
-    return clen;	/* Length of compressed message */
+    return next;
 }
 
 /*
-                PARSE QUESTION SECTION
+                PARSE ONE RESOURCE RECORD
 
-    Description : This function parses the qeustion record of the reply message.
-    Arguments   : msg - is a pointer to the reply message
-                 cp  - is a pointer to the qeustion record.
-    Returns     : a pointer the to next record.
+    Description : Parses the resource record at offset 'off' and moves past it
+                  by its RDLENGTH, whatever its type. An Internet-class A record
+                  with a 4-byte address is copied to 'ip' and flagged in '*found'
+                  (a later A record replaces an earlier one, as before).
+    Returns     : the offset of the next record, or -1 if the record does not
+                  fit in the message.
 */
-uint8_t * dns_question(uint8_t * msg, uint8_t * cp) {
-    int len;
-    char name[MAXCNAME];
+static int32_t dns_answer(const uint8_t * msg, uint16_t msglen, uint16_t off,
+                          uint8_t * ip, uint8_t * found) {
+    int32_t  pos;
+    uint16_t type, cls, rdlen;
 
-    len = parse_name(msg, cp, name, MAXCNAME);
-
-
-    if (len == -1) {
-        return 0;
+    pos = dns_walk_name(msg, msglen, off, 0, 0);
+    if (pos < 0 || (uint32_t)pos + 10 > msglen) {
+        return -1;
     }
-
-    cp += len;
-    cp += 2;		/* type */
-    cp += 2;		/* class */
-
-    return cp;
-}
-
-
-/*
-                PARSE ANSER SECTION
-
-    Description : This function parses the answer record of the reply message.
-    Arguments   : msg - is a pointer to the reply message
-                 cp  - is a pointer to the answer record.
-    Returns     : a pointer the to next record.
-*/
-uint8_t * dns_answer(uint8_t * msg, uint8_t * cp, uint8_t * ip_from_dns) {
-    int len, type;
-    char name[MAXCNAME];
-
-    len = parse_name(msg, cp, name, MAXCNAME);
-
-    if (len == -1) {
-        return 0;
+    type  = dns_rd16(&msg[pos]);
+    cls   = dns_rd16(&msg[pos + 2]);
+    rdlen = dns_rd16(&msg[pos + 8]);   /* after type, class and TTL */
+    pos += 10;
+    if ((uint32_t)pos + rdlen > msglen) {
+        return -1;
     }
-
-    cp += len;
-    type = get16(cp);
-    cp += 2;		/* type */
-    cp += 2;		/* class */
-    cp += 4;		/* ttl */
-    cp += 2;		/* len */
-
-
-    switch (type) {
-    case TYPE_A:
-        /* Just read the address directly into the structure */
-        ip_from_dns[0] = *cp++;
-        ip_from_dns[1] = *cp++;
-        ip_from_dns[2] = *cp++;
-        ip_from_dns[3] = *cp++;
-        break;
-    case TYPE_CNAME:
-    case TYPE_MB:
-    case TYPE_MG:
-    case TYPE_MR:
-    case TYPE_NS:
-    case TYPE_PTR:
-        /* These types all consist of a single domain name */
-        /* convert it to ascii format */
-        len = parse_name(msg, cp, name, MAXCNAME);
-        if (len == -1) {
-            return 0;
-        }
-
-        cp += len;
-        break;
-    case TYPE_HINFO:
-        len = *cp++;
-        cp += len;
-
-        len = *cp++;
-        cp += len;
-        break;
-    case TYPE_MX:
-        cp += 2;
-        /* Get domain name of exchanger */
-        len = parse_name(msg, cp, name, MAXCNAME);
-        if (len == -1) {
-            return 0;
-        }
-
-        cp += len;
-        break;
-    case TYPE_SOA:
-        /* Get domain name of name server */
-        len = parse_name(msg, cp, name, MAXCNAME);
-        if (len == -1) {
-            return 0;
-        }
-
-        cp += len;
-
-        /* Get domain name of responsible person */
-        len = parse_name(msg, cp, name, MAXCNAME);
-        if (len == -1) {
-            return 0;
-        }
-
-        cp += len;
-
-        cp += 4;
-        cp += 4;
-        cp += 4;
-        cp += 4;
-        cp += 4;
-        break;
-    case TYPE_TXT:
-        /* Just stash */
-        break;
-    default:
-        /* Ignore */
-        break;
+    if (type == TYPE_A && cls == CLASS_IN && rdlen == 4) {
+        memcpy(ip, &msg[pos], 4);
+        *found = 1;
     }
-
-    return cp;
+    return pos + rdlen;
 }
 
 /*
                 PARSE THE DNS REPLY
 
-    Description : This function parses the reply message from DNS server.
-    Arguments   : dhdr - is a pointer to the header for DNS message
-                 buf  - is a pointer to the reply message.
-                 len  - is the size of reply message.
-    Returns     : -1 - Domain name lenght is too big
-                  0 - Fail (Timout or parse error)
-                  1 - Success,
+    Description : Checks that the 'msglen' bytes in 'msg' are the reply to the
+                  query with ID 'qid' for 'qname', then takes the IPv4 address
+                  from the answer section.
+    Returns     : DNS_PARSE_IGNORE - not the reply to this query: too short,
+                                     other ID, not a response, other opcode,
+                                     not exactly one question, or other question
+                  0 - the server reports an error, or no A record was found
+                  1 - success; only then is 'ip_from_dns' written
 */
-int8_t parseDNSMSG(struct dhdr * pdhdr, uint8_t * pbuf, uint8_t * ip_from_dns) {
-    uint16_t tmp;
-    uint16_t i;
-    uint8_t * msg;
-    uint8_t * cp;
+static int8_t parseDNSMSG(const uint8_t * msg, uint16_t msglen, uint16_t qid,
+                          const char * qname, uint8_t * ip_from_dns) {
+    uint16_t flags, ancount, i;
+    int32_t  pos;
+    uint8_t  match = 0, found = 0;
+    uint8_t  ip[4];
 
-    msg = pbuf;
-    memset(pdhdr, 0, sizeof(*pdhdr));
-
-    pdhdr->id = get16(&msg[0]);
-    tmp = get16(&msg[2]);
-    if (tmp & 0x8000) {
-        pdhdr->qr = 1;
+    if (msglen < DNS_HDR_LEN || dns_rd16(&msg[0]) != qid) {
+        return DNS_PARSE_IGNORE;
     }
-
-    pdhdr->opcode = (tmp >> 11) & 0xf;
-
-    if (tmp & 0x0400) {
-        pdhdr->aa = 1;
+    flags = dns_rd16(&msg[2]);
+    if ((flags & 0x8000) == 0 || ((flags >> 11) & 0x0F) != 0 || dns_rd16(&msg[4]) != 1) {
+        return DNS_PARSE_IGNORE;
     }
-    if (tmp & 0x0200) {
-        pdhdr->tc = 1;
+    ancount = dns_rd16(&msg[6]);
+
+    /* Question: same name, type A, class IN */
+    pos = dns_walk_name(msg, msglen, DNS_HDR_LEN, qname, &match);
+    if (pos < 0 || !match || (uint32_t)pos + 4 > msglen ||
+            dns_rd16(&msg[pos]) != TYPE_A || dns_rd16(&msg[pos + 2]) != CLASS_IN) {
+        return DNS_PARSE_IGNORE;
     }
-    if (tmp & 0x0100) {
-        pdhdr->rd = 1;
-    }
-    if (tmp & 0x0080) {
-        pdhdr->ra = 1;
-    }
+    pos += 4;
 
-    pdhdr->rcode = tmp & 0xf;
-    pdhdr->qdcount = get16(&msg[4]);
-    pdhdr->ancount = get16(&msg[6]);
-    pdhdr->nscount = get16(&msg[8]);
-    pdhdr->arcount = get16(&msg[10]);
-
-
-    /* Now parse the variable length sections */
-    cp = &msg[12];
-
-    /* Question section */
-    for (i = 0; i < pdhdr->qdcount; i++) {
-        cp = dns_question(msg, cp);
-#ifdef _DNS_DEUBG_
-        printf("MAX_DOMAIN_NAME is too small, it should be redfine in dns.h");
-#endif
-        if (!cp) {
-            return -1;
-        }
-    }
-
-    /* Answer section */
-    for (i = 0; i < pdhdr->ancount; i++) {
-        cp = dns_answer(msg, cp, ip_from_dns);
-#ifdef _DNS_DEUBG_
-        printf("MAX_DOMAIN_NAME is too small, it should be redfine in dns.h");
-#endif
-        if (!cp) {
-            return -1;
-        }
-    }
-
-    /* Name server (authority) section */
-    for (i = 0; i < pdhdr->nscount; i++) {
-        ;
-    }
-
-    /* Additional section */
-    for (i = 0; i < pdhdr->arcount; i++) {
-        ;
-    }
-
-    if (pdhdr->rcode == 0) {
-        return 1;    // No error
-    } else {
+    if ((flags & 0x000F) != NO_ERROR) {
         return 0;
     }
+
+    /* Answers: stop at the end of the data even if ancount claims more */
+    for (i = 0; i < ancount && (uint32_t)pos < msglen; i++) {
+        pos = dns_answer(msg, msglen, (uint16_t)pos, ip, &found);
+        if (pos < 0) {
+            break;
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+    memcpy(ip_from_dns, ip, 4);
+    return 1;
 }
 
 
 /*
                 MAKE DNS QUERY MESSAGE
 
-    Description : This function makes DNS query message.
-    Arguments   : op   - Recursion desired
-                 name - is a pointer to the domain name.
-                 buf  - is a pointer to the buffer for DNS message.
-                 len  - is the MAX. size of buffer.
-    Returns     : the pointer to the DNS message.
+    Description : This function makes a DNS query message (QTYPE A, QCLASS IN).
+    Arguments   : op      - opcode
+                  id      - transaction ID
+                  name    - dotted host name: labels of 1 to 63 bytes, at most
+                            DNS_NAME_TEXT_MAX characters, one trailing dot allowed.
+                            At most DNS_NAME_TEXT_MAX + 2 bytes of it are read.
+                  buf     - buffer for the DNS message
+                  bufsize - size of buf
+    Returns     : the length of the message, or -1 if the name is invalid or
+                  the query does not fit in buf.
 */
-int16_t dns_makequery(uint16_t op, char * name, uint8_t * buf, uint16_t len) {
-    uint8_t *cp;
-    char *cp1;
-    char sname[MAXCNAME];
-    char *dname;
-    uint16_t p;
-    uint16_t dlen;
+static int16_t dns_makequery(uint16_t op, uint16_t id, const char * name, uint8_t * buf, uint16_t bufsize) {
+    uint16_t n, i, start, pos, len;
 
-    cp = buf;
-
-    DNS_MSGID++;
-    cp = put16(cp, DNS_MSGID);
-    p = (op << 11) | 0x0100;			/* Recursion desired */
-    cp = put16(cp, p);
-    cp = put16(cp, 1);
-    cp = put16(cp, 0);
-    cp = put16(cp, 0);
-    cp = put16(cp, 0);
-
-    strcpy(sname, name);
-    dname = sname;
-    dlen = strlen(dname);
-    for (;;) {
-        /* Look for next dot */
-        cp1 = strchr(dname, '.');
-
-        if (cp1 != NULL) {
-            len = cp1 - dname;    /* More to come */
-        } else {
-            len = dlen;    /* Last component */
+    for (n = 0; name[n] != '\0'; n++) {
+        if (n > DNS_NAME_TEXT_MAX) {
+            return -1;
         }
-
-        *cp++ = len;				/* Write length of component */
-        if (len == 0) {
-            break;
-        }
-
-        /* Copy component up to (but not including) dot */
-        strncpy((char *)cp, dname, len);
-        cp += len;
-        if (cp1 == NULL) {
-            *cp++ = 0;			/* Last one; write null and finish */
-            break;
-        }
-        dname += len + 1;
-        dlen -= len + 1;
+    }
+    if (n > 0 && name[n - 1] == '.') {
+        n--;
+    }
+    if (n == 0 || n > DNS_NAME_TEXT_MAX || (uint32_t)DNS_HDR_LEN + n + 2 + 4 > bufsize) {
+        return -1;
     }
 
-    cp = put16(cp, 0x0001);				/* type */
-    cp = put16(cp, 0x0001);				/* class */
+    put16(&buf[0], id);
+    put16(&buf[2], (uint16_t)((op << 11) | 0x0100));    /* Recursion desired */
+    put16(&buf[4], 1);
+    memset(&buf[6], 0, 6);
 
-    return ((int16_t)((uint32_t)(cp) - (uint32_t)(buf)));
+    pos = DNS_HDR_LEN;
+    start = 0;
+    for (i = 0; i <= n; i++) {
+        if (i == n || name[i] == '.') {
+            len = (uint16_t)(i - start);
+            if (len == 0 || len > 63) {
+                return -1;
+            }
+            buf[pos++] = (uint8_t)len;
+            memcpy(&buf[pos], &name[start], len);
+            pos = (uint16_t)(pos + len);
+            start = (uint16_t)(i + 1);
+        }
+    }
+    buf[pos++] = 0;
+    put16(&buf[pos], 0x0001);                          /* type */
+    put16(&buf[pos + 2], 0x0001);                      /* class */
+    return (int16_t)(pos + 4);
 }
 
 /*
@@ -512,7 +420,54 @@ int8_t check_DNS_timeout(void) {
     return 1; // no timer over, no timeout occur
 }
 
+/* Returns 1 if a datagram from sip:sport may be the reply of the server dns_ip. */
+static uint8_t dns_from_server(const uint8_t * sip, uint16_t sport, const uint8_t * dns_ip) {
+    if (sport != IPPORT_DOMAIN) {
+        return 0;
+    }
+#if !DNS_SKIP_SERVER_IP_CHECK
+    if (memcmp(sip, dns_ip, 4) != 0) {
+        return 0;
+    }
+#else
+    (void)sip;
+    (void)dns_ip;
+#endif
+    return 1;
+}
 
+/* 16 random bits: the DNS-only source if one is registered, else the library's
+   (reg_wizchip_rand_cbfunc(), or rand() without one). */
+static uint16_t dns_rand(void) {
+    return dns_rand16 ? dns_rand16() : wizchip_rand16();
+}
+
+/*
+    Picks a random source port in 49152..65535 that no other open socket uses.
+    Returns 0 (port chosen by the socket layer) when no free port was found in
+    8 tries.
+*/
+static uint16_t dns_pick_port(void) {
+    uint8_t  tries, sn;
+    uint16_t port;
+
+    for (tries = 0; tries < 8; tries++) {
+        port = (uint16_t)(49152u + (dns_rand() & 0x3FFFu));
+        for (sn = 0; sn < _WIZCHIP_SOCK_NUM_; sn++) {
+            if (sn != DNS_SOCKET && getSn_SR(sn) != SOCK_CLOSED && DNS_GET_LOCAL_PORT(sn) == port) {
+                break;
+            }
+        }
+        if (sn == _WIZCHIP_SOCK_NUM_) {
+            return port;
+        }
+    }
+    return 0;
+}
+
+void reg_dns_rand_cbfunc(uint16_t (*rand16)(void)) {
+    dns_rand16 = rand16;
+}
 
 /* DNS CLIENT INIT */
 void DNS_init(uint8_t s, uint8_t * buf) {
@@ -524,9 +479,10 @@ void DNS_init(uint8_t s, uint8_t * buf) {
 /* DNS CLIENT RUN */
 int8_t DNS_run(uint8_t * dns_ip, uint8_t * name, uint8_t * ip_from_dns) {
     int8_t ret;
-    struct dhdr dhp;
-    uint8_t ip[4];
-    uint16_t len, port;
+    int16_t len;
+    uint16_t qid, port, lport, rsr, rem;
+    int32_t rlen;
+    uint8_t ip[16];         // W6100/W6300 report up to 16 address bytes
     int8_t ret_check_timeout;
 
     retry_count = 0;
@@ -536,14 +492,22 @@ int8_t DNS_run(uint8_t * dns_ip, uint8_t * name, uint8_t * ip_from_dns) {
     uint8_t addr_len;
 #endif
 
+    qid = dns_rand();
+    len = dns_makequery(0, qid, (const char *)name, pDNSMSG, MAX_DNS_BUF_SIZE);
+    if (len < 0) {
+        return -1;
+    }
+
     // Socket open
-    socket(DNS_SOCKET, Sn_MR_UDP, 0, 0);
+    if (socket(DNS_SOCKET, Sn_MR_UDP, dns_pick_port(), 0) != (int8_t)DNS_SOCKET) {
+        return 0;
+    }
+    lport = DNS_GET_LOCAL_PORT(DNS_SOCKET);   // to reopen on the same port
 
 #ifdef _DNS_DEBUG_
     printf("> DNS Query to DNS Server : %d.%d.%d.%d\r\n", dns_ip[0], dns_ip[1], dns_ip[2], dns_ip[3]);
 #endif
 
-    len = dns_makequery(0, (char *)name, pDNSMSG, MAX_DNS_BUF_SIZE);
 #if 1
     // 20231016 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
@@ -556,27 +520,53 @@ int8_t DNS_run(uint8_t * dns_ip, uint8_t * name, uint8_t * ip_from_dns) {
 #endif
 
     while (1) {
-        if ((len = getSn_RX_RSR(DNS_SOCKET)) > 0) {
-            if (len > MAX_DNS_BUF_SIZE) {
-                len = MAX_DNS_BUF_SIZE;
+        if ((rsr = getSn_RX_RSR(DNS_SOCKET)) > 0) {
+            if (rsr > MAX_DNS_BUF_SIZE) {
+                rsr = MAX_DNS_BUF_SIZE;
             }
+            port = 0;
 #if 1
             // 20231019 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
-            len = recvfrom(DNS_SOCKET, pDNSMSG, len, ip, &port, &addr_len);
+            addr_len = 0;
+            rlen = recvfrom(DNS_SOCKET, pDNSMSG, rsr, ip, &port, &addr_len);
 #else
-            len = recvfrom(DNS_SOCKET, pDNSMSG, len, ip, &port);
+            rlen = recvfrom(DNS_SOCKET, pDNSMSG, rsr, ip, &port);
 #endif
 #else
-            len = recvfrom(DNS_SOCKET, pDNSMSG, len, ip, &port);
+            rlen = recvfrom(DNS_SOCKET, pDNSMSG, rsr, ip, &port);
 #endif
 #ifdef _DNS_DEBUG_
-            printf("> Receive DNS message from %d.%d.%d.%d(%d). len = %d\r\n", ip[0], ip[1], ip[2], ip[3], port, len);
+            printf("> Receive DNS message from %d.%d.%d.%d(%d). len = %d\r\n", ip[0], ip[1], ip[2], ip[3], port, (int)rlen);
 #endif
-            ret = parseDNSMSG(&dhp, pDNSMSG, ip_from_dns);
-            break;
+            if (rlen < 0) {
+                close(DNS_SOCKET);
+                return 0;
+            }
+            rem = 0;
+            getsockopt(DNS_SOCKET, SO_REMAINSIZE, &rem);
+
+            ret = DNS_PARSE_IGNORE;
+            if (rlen > 0 && dns_from_server(ip, port, dns_ip)
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+                    && addr_len == 4
+#endif
+               ) {
+                ret = parseDNSMSG(pDNSMSG, (uint16_t)rlen, qid, (const char *)name, ip_from_dns);
+            }
+            if (ret != DNS_PARSE_IGNORE) {
+                break;
+            }
+            // Not the reply to this query: drop it and keep waiting.
+            // The rest of an oversized datagram is dropped by reopening the
+            // socket. Datagrams queued behind it are dropped too; the query
+            // is sent again when the wait times out.
+            if (rem != 0) {
+                close(DNS_SOCKET);
+                socket(DNS_SOCKET, Sn_MR_UDP, lport, 0);
+            }
         }
-        // Check Timeout
+        // Check Timeout (also while unwanted datagrams keep arriving)
         ret_check_timeout = check_DNS_timeout();
         if (ret_check_timeout < 0) {
 
@@ -590,6 +580,8 @@ int8_t DNS_run(uint8_t * dns_ip, uint8_t * name, uint8_t * ip_from_dns) {
 #ifdef _DNS_DEBUG_
             printf("> DNS Timeout\r\n");
 #endif
+            // The buffer may hold a dropped datagram: rebuild the same query.
+            len = dns_makequery(0, qid, (const char *)name, pDNSMSG, MAX_DNS_BUF_SIZE);
 #if 1
             // 20231016 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))

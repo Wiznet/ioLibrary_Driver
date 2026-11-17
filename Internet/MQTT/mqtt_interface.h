@@ -103,8 +103,9 @@
 
 	if (opts.showtopics)
 	{
-		memcpy(testbuffer,(char*)message->payload,(int)message->payloadlen);
-		(testbuffer + (int)message->payloadlen + 1) = "\n";
+		int n = ((int)message->payloadlen < (int)sizeof(testbuffer)) ? (int)message->payloadlen : (int)sizeof(testbuffer) - 1;
+		memcpy(testbuffer,(char*)message->payload,n);
+		testbuffer[n] = 0;
 		printf("%s\r\n",testbuffer);
 	}
 

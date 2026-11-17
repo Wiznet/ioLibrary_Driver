@@ -20,6 +20,18 @@ uint8_t time_zone;
 uint16_t ntp_retry_cnt = 0; //counting the ntp retry number
 
 /*
+    Request pacing (RFC 4330 section 10): never two requests within
+    SNTP_RETRY_MIN_SEC, exponential backoff while there is no reply, and the
+    longest wait after a reply. The time comes from SNTP_time_handler().
+*/
+static volatile uint32_t sntp_ticks = 0;        // seconds counted by SNTP_time_handler()
+static volatile uint8_t sntp_tick_seen = 0;     // SNTP_time_handler() has been called
+static uint32_t sntp_last_send = 0;             // sntp_ticks at the last request
+static uint8_t sntp_sent = 0;                   // a request has been sent since start-up
+static uint8_t sntp_done = 0;                   // a reply was taken since SNTP_init()
+static uint16_t sntp_wait = SNTP_RETRY_MIN_SEC; // seconds to wait after the last request
+
+/*
     00)UTC-12:00 Baker Island, Howland Island (both uninhabited)
     01) UTC-11:00 American Samoa, Samoa
     02) UTC-10:00 (Summer)French Polynesia (most), United States (Aleutian Islands, Hawaii)
@@ -76,6 +88,12 @@ void get_seconds_from_ntp_server(uint8_t *buf, uint16_t idx) {
     uint8_t i = 0;
     for (i = 0; i < 4; i++) {
         seconds = (seconds << 8) | buf[idx + i];
+    }
+    // RFC 4330 section 3: with the most significant bit clear, the time is in
+    // the era that starts on 7 February 2036. This also keeps every value above
+    // the largest negative time zone offset.
+    if ((seconds & 0x80000000UL) == 0) {
+        seconds += 0x100000000ULL;
     }
     switch (time_zone) {
     case 0:
@@ -223,6 +241,9 @@ void SNTP_init(uint8_t s, uint8_t *ntp_server, uint8_t tz, uint8_t *buf) {
     time_zone = tz;
 
     data_buf = buf;
+    ntp_retry_cnt = 0;
+    sntp_wait = SNTP_RETRY_MIN_SEC;     // the last request (if any) still counts
+    sntp_done = 0;
 
     uint8_t Flag;
     NTPformat.leap = 0;           /* leap indicator */
@@ -243,8 +264,105 @@ void SNTP_init(uint8_t s, uint8_t *ntp_server, uint8_t tz, uint8_t *buf) {
     memcpy(ntpmessage, (void const*)(&Flag), 1);
 }
 
+/*
+    Checks a datagram of len bytes received in data_buf from ip and port
+    (RFC 4330 section 5). Returns 1 for a reply of the server.
+*/
+static uint8_t sntp_reply_ok(int32_t len, const uint8_t *ip, uint16_t port) {
+    if (len < 48) {
+        return 0;                       // not a whole NTP header
+    }
+#if !SNTP_SKIP_SERVER_IP_CHECK
+    if (memcmp(ip, NTPformat.dstaddr, 4) != 0) {
+        return 0;
+    }
+#else
+    (void)ip;
+#endif
+    if (port != ntp_port) {
+        return 0;
+    }
+    if (((data_buf[0] & 0x07) != 4) || ((data_buf[0] >> 6) == 3) || (data_buf[1] == 0)) {
+        return 0;                       // not server mode, clock not synchronised, or kiss-o'-death
+    }
+    if ((data_buf[40] | data_buf[41] | data_buf[42] | data_buf[43]) == 0) {
+        return 0;                       // no transmit time
+    }
+#if !SNTP_SKIP_ORIGIN_CHECK
+    if (memcmp(&data_buf[24], &ntpmessage[40], 8) != 0) {
+        return 0;                       // not the answer to the last request (RFC 4330 section 5, check 3)
+    }
+#endif
+    return 1;
+}
+
+/*
+    Puts a new random value in the transmit timestamp of the request; the
+    server copies it to the originate timestamp of its reply.
+*/
+static void sntp_new_nonce(void) {
+    uint8_t i;
+    for (i = 40; i < 48; i += 2) {
+        uint16_t r = wizchip_rand16();
+        ntpmessage[i] = (uint8_t)(r >> 8);
+        ntpmessage[i + 1] = (uint8_t)r;
+    }
+}
+
+void SNTP_time_handler(void) {
+    sntp_ticks++;
+    sntp_tick_seen = 1;
+}
+
+/*
+    Returns 1 when a request may be sent now. With the tick: more than
+    sntp_wait seconds after the last request (the tick moves in whole seconds,
+    so "more than" keeps the real interval at least sntp_wait). Without the
+    tick the time is unknown: one request per SNTP_init(), none after a reply.
+*/
+static uint8_t sntp_send_due(void) {
+    if (!sntp_sent) {
+        return 1;                       // first request since start-up
+    }
+    if (sntp_tick_seen) {
+        return (uint8_t)((uint32_t)(sntp_ticks - sntp_last_send) > sntp_wait);
+    }
+    return (uint8_t)((ntp_retry_cnt == 0) && !sntp_done);
+}
+
+/* Records a request that was just sent. */
+static void sntp_mark_sent(void) {
+    sntp_last_send = sntp_ticks;
+    sntp_sent = 1;
+    ntp_retry_cnt++;
+}
+
+/* Reads and drops the rest of a datagram longer than data_buf. */
+static void sntp_drop_rest(void) {
+    uint16_t rest = 0;
+    uint8_t ip[16];
+    uint16_t port;
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+    uint8_t ip_len;
+#endif
+
+    getsockopt(NTP_SOCKET, SO_REMAINSIZE, &rest);
+    while (rest != 0) {
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+        if (recvfrom(NTP_SOCKET, data_buf, (rest < MAX_SNTP_BUF_SIZE) ? rest : MAX_SNTP_BUF_SIZE, ip, &port, &ip_len) <= 0) {
+#else
+        if (recvfrom(NTP_SOCKET, data_buf, (rest < MAX_SNTP_BUF_SIZE) ? rest : MAX_SNTP_BUF_SIZE, ip, &port) <= 0) {
+#endif
+            break;
+        }
+        rest = 0;
+        getsockopt(NTP_SOCKET, SO_REMAINSIZE, &rest);
+    }
+}
+
 int8_t SNTP_run(datetime *time) {
     uint16_t RSR_len;
+    int32_t len;
     uint32_t destip = 0;
     uint16_t destport;
     uint16_t startindex = 40; //last 8-byte of data_buf[size is 48 byte] is xmt, so the startindex should be 40
@@ -262,30 +380,37 @@ int8_t SNTP_run(datetime *time) {
 #if 1
             // 20231019 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
-            recvfrom(NTP_SOCKET, data_buf, RSR_len, (uint8_t *)&destip, &destport, &addr_len);
+            len = recvfrom(NTP_SOCKET, data_buf, RSR_len, (uint8_t *)&destip, &destport, &addr_len);
 #else
-            recvfrom(NTP_SOCKET, data_buf, RSR_len, (uint8_t *)&destip, &destport);
+            len = recvfrom(NTP_SOCKET, data_buf, RSR_len, (uint8_t *)&destip, &destport);
 #endif
 #else
-            recvfrom(NTP_SOCKET, data_buf, RSR_len, (uint8_t *)&destip, &destport);
+            len = recvfrom(NTP_SOCKET, data_buf, RSR_len, (uint8_t *)&destip, &destport);
 #endif
 
-            get_seconds_from_ntp_server(data_buf, startindex);
-            time->yy = Nowdatetime.yy;
-            time->mo = Nowdatetime.mo;
-            time->dd = Nowdatetime.dd;
-            time->hh = Nowdatetime.hh;
-            time->mm = Nowdatetime.mm;
-            time->ss = Nowdatetime.ss;
+            if (sntp_reply_ok(len, (uint8_t *)&destip, destport)) {
+                get_seconds_from_ntp_server(data_buf, startindex);
+                time->yy = Nowdatetime.yy;
+                time->mo = Nowdatetime.mo;
+                time->dd = Nowdatetime.dd;
+                time->hh = Nowdatetime.hh;
+                time->mm = Nowdatetime.mm;
+                time->ss = Nowdatetime.ss;
 
-            ntp_retry_cnt = 0;
-            close(NTP_SOCKET);
+                ntp_retry_cnt = 0;
+                sntp_wait = SNTP_RETRY_MAX_SEC;     // RFC 4330 section 10: after a reply, the longest wait
+                sntp_done = 1;
+                close(NTP_SOCKET);
 
-            return 1;
+                return 1;
+            }
+            // not a reply of the server: drop it and keep waiting
+            sntp_drop_rest();
         }
 
         if (ntp_retry_cnt < 0xFFFF) {
-            if (ntp_retry_cnt == 0) { //first send request, no need to wait
+            if ((ntp_retry_cnt == 0) && sntp_send_due()) { //first send request, no need to wait
+                sntp_new_nonce();
 #if 1
                 // 20231016 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
@@ -296,9 +421,12 @@ int8_t SNTP_run(datetime *time) {
 #else
                 sendto(NTP_SOCKET, ntpmessage, sizeof(ntpmessage), NTPformat.dstaddr, ntp_port);
 #endif
-                ntp_retry_cnt++;
-            } else { // send request again? it should wait for a while
-                if ((ntp_retry_cnt % 0xFFF) == 0) { //wait time
+                sntp_mark_sent();
+            } else if (ntp_retry_cnt != 0) { // send request again? it should wait for a while
+                // No reply yet (a kiss-o'-death reply was dropped above): exponential
+                // backoff, as RFC 4330 sections 8 and 10 ask with a single server.
+                if (sntp_send_due()) { //wait time
+                    sntp_new_nonce();
 #if 1
                     // 20231016 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
@@ -312,7 +440,8 @@ int8_t SNTP_run(datetime *time) {
 #ifdef _SNTP_DEBUG_
                     printf("ntp retry: %d\r\n", ntp_retry_cnt);
 #endif
-                    ntp_retry_cnt++;
+                    sntp_mark_sent();
+                    sntp_wait = (sntp_wait > (SNTP_RETRY_MAX_SEC / 2)) ? SNTP_RETRY_MAX_SEC : (uint16_t)(sntp_wait * 2);
                 }
             }
         } else { //ntp retry fail
@@ -324,7 +453,11 @@ int8_t SNTP_run(datetime *time) {
         }
         break;
     case SOCK_CLOSED:
+#if SNTP_FIXED_LOCAL_PORT
         socket(NTP_SOCKET, Sn_MR_UDP, ntp_port, 0);
+#else
+        socket(NTP_SOCKET, Sn_MR_UDP, sock_random_port(NTP_SOCKET), 0);   // RFC 4330 section 5
+#endif
         break;
     }
     // Return value
@@ -460,7 +593,7 @@ tstamp changedatetime_to_seconds(void) {
         }
     }
 
-    seconds = (total_day + Nowdatetime.dd - 1) * 24 * 3600;
+    seconds = (tstamp)(total_day + Nowdatetime.dd - 1) * 24 * 3600;    // beyond 32 bits after 2036
     seconds += Nowdatetime.ss;//seconds
     seconds += Nowdatetime.mm * 60; //minute
     seconds += Nowdatetime.hh * 3600; //hour

@@ -106,8 +106,27 @@ typedef struct {
 /* SNMP : Functions                                                                         */
 /********************************************************************************************/
 // SNMP Main functions
+/*
+    @note SNMPv1 has no access control besides the community string, which
+          travels in clear text. As delivered, a manager that knows COMMUNITY
+          (snmp_custom.h) can SET every entry of snmpData[], read-only MIB-II
+          objects such as sysDescr included.
+    @note A SET is applied to all its bindings or to none (RFC 1157). It takes a
+          string of at most MAX_STRING - 1 bytes, an object identifier of at most
+          MAX_STRING bytes, and an integer of 1 to 4 bytes; other values are
+          answered with badValue. A request longer than MAX_SNMPMSG_LEN is
+          dropped, and one whose response would be longer is answered with
+          tooBig.
+*/
 void snmpd_init(uint8_t * managerIP, uint8_t * agentIP, uint8_t sn_agent, uint8_t sn_trap);
 int32_t snmpd_run(void);
+/*
+    @brief Sends an SNMPv1 trap to managerIP. The time-stamp is the time since
+           snmpd_init() in 10 ms units (sysUpTime).
+    @return 0, or -1 when the trap does not fit in MAX_TRAPMSG_LEN or
+            specificTrap is above 0x7FFFFFFF (an INTEGER that managers
+            reading signed 32-bit values would reject); nothing is sent then.
+*/
 int32_t snmp_sendTrap(uint8_t * managerIP, uint8_t * agentIP, int8_t* community, dataEntryType enterprise_oid, uint32_t genericTrap, uint32_t specificTrap, uint32_t va_count, ...);
 
 // SNMP Time handler functions
