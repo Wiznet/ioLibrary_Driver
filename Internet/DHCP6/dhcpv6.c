@@ -180,6 +180,20 @@ static uint16_t dhcp6_sid_len;
 static uint16_t dhcp6_rx_status;               // Status Code of the message, 0 (Success) if absent
 static uint16_t dhcp6_ia_status;               // Status Code in its IA_NA, 0 if absent
 static uint8_t  dhcp6_rx_addr;                 // 1 if its IA_NA holds an IA Address
+static uint8_t  dhcp6_rx_dns[16];              // its DNS Recursive Name Server, if dhcp6_rx_has_dns
+static uint8_t  dhcp6_rx_has_dns;
+
+/*
+    DNS6_Address takes the DNS server of a message only once the client accepts
+    that message: the REPLY that assigns the address (stateful) or the REPLY to
+    the INFORMATION-REQUEST (stateless). An ADVERTISE, or a REPLY of a server
+    that was not chosen, used to set it too.
+*/
+static void dhcp6_take_dns(void) {
+    if (dhcp6_rx_has_dns) {
+        memcpy(DNS6_Address, dhcp6_rx_dns, 16);
+    }
+}
 
 /*
     A new transaction ID (RFC 8415 section 16.1: random) from the library's
@@ -855,6 +869,7 @@ int8_t parseDHCP6MSG(void) {
     dhcp6_rx_status = 0;
     dhcp6_ia_status = 0;
     dhcp6_rx_addr = 0;
+    dhcp6_rx_has_dns = 0;
 #ifdef _DHCP6_DEBUG_
     printf("in ADVER or REPLY(7) type : %x \r\n", *p);
 #endif
@@ -946,7 +961,8 @@ int8_t parseDHCP6MSG(void) {
 #ifdef _DHCP6_DEBUG_
             printf("in DNS Recursive Name Server \r\n");
 #endif
-            memcpy(DNS6_Address, v, 16);
+            memcpy(dhcp6_rx_dns, v, 16);    // DNS6_Address only if accepted, dhcp6_take_dns()
+            dhcp6_rx_has_dns = 1;
             break;
 
         case OPT_STATUS_CODE:
@@ -1016,6 +1032,7 @@ uint8_t DHCP6_run2(void) {
     case STATE_DHCP6_INFOREQ:
         // Before, the next call returned DHCP6_IP_LEASED without any REPLY.
         if ((type == DHCP6_REPLY) && (dhcp6_rx_status == 0)) {
+            dhcp6_take_dns();
             dhcp6_state = STATE_DHCP6_LEASED;
             return DHCP6_IP_LEASED;
         }
@@ -1096,6 +1113,7 @@ uint8_t DHCP6_run(wiz_NetInfo *netinfo) {
                 return DHCP6_FAILED;
             }
             memcpy(DHCP6_allocated_ip, recv_IP, 16);
+            dhcp6_take_dns();
             // 20190318
             //NETUNLOCK();
 
