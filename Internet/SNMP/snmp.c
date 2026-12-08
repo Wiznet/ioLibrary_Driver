@@ -494,7 +494,20 @@ int32_t setEntry(int32_t id, void *val, int32_t vlen, uint8_t dataType, int32_t 
     case SNMPDTYPE_TIME_TICKS :
     case SNMPDTYPE_COUNTER :
     case SNMPDTYPE_GAUGE : {
-        snmpData[id].u.intval = getValue((uint8_t *)val, vlen);
+        const uint8_t *bytes = val;
+        uint32_t value = (uint32_t)getValue((uint8_t *)val, vlen);
+
+        /*
+            An INTEGER is a signed two's-complement value: a SET of fewer than
+            4 bytes with the top bit of its first byte set is negative (0xFB is
+            -5, not 251). TimeTicks, Counter and Gauge are unsigned and stay
+            as read. checkSetValue() has limited vlen to 1..4.
+        */
+        if ((snmpData[id].dataType == SNMPDTYPE_INTEGER) && (vlen < (int32_t)sizeof(uint32_t)) && (bytes[0] & 0x80)) {
+            value |= 0xFFFFFFFFu << (vlen * 8);
+        }
+
+        snmpData[id].u.intval = value;
         snmpData[id].dataLen = vlen;
 
         if (snmpData[id].setfunction != NULL) {
