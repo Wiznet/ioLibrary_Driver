@@ -338,16 +338,14 @@ int32_t getOID(int32_t id, uint8_t *oid, uint8_t *len) {
 
 int32_t getValue(uint8_t *vptr, int32_t vlen) {
     int32_t index = 0;
-    int32_t value = 0;
+    // unsigned: a signed shift overflows on a 4-byte value from 0x80000000 (undefined behaviour)
+    uint32_t value = 0;
 
     while (index < vlen) {
-        if (index != 0) {
-            value <<= 8;
-        }
-        value |= vptr[index++];
+        value = (value << 8) | vptr[index++];
     }
 
-    return value;
+    return (int32_t)value;
 }
 
 
