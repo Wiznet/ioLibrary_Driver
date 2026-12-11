@@ -494,7 +494,7 @@ uint8_t Address_Auto_Config_RA(uint8_t sn, uint8_t *icmpbuf, uint16_t buf_size, 
     setSLIRCLR(SLIR_TOUT | SLIR_RS);
     if (n <= 0) {
         close(sn);
-        AAC_PRINTF("no Router Advertisement@r@n");
+        AAC_PRINTF("no Router Advertisement\r\n");
         return (uint8_t)ERROR_TIMEOUT;
     }
     size = (uint16_t)n;

@@ -75,8 +75,9 @@
 /*
     @brief Largest DHCPv6 message read into the buffer given to DHCP6_init().
     @details The buffer must hold at least this many bytes. A longer message is
-             dropped. Can be set at build time (128 to 1452); the REQUEST the
-             client builds in the same buffer takes 76 bytes.
+             dropped. Can be set at build time (128 to 1452). The REQUEST the
+             client builds in the same buffer is 66 bytes plus the server's DUID
+             (at most 196 bytes); a REQUEST that does not fit is not sent.
 */
 #ifndef DHCP6_MAX_MSG_SIZE
 #define DHCP6_MAX_MSG_SIZE 512
