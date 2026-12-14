@@ -221,7 +221,7 @@ extern "C" {
 */
 
 /**
-    @brief Chip Identification Register address [RO] [0x6300]
+    @brief Chip Identification Register address [RO] [0x6100]
     @sa getCIDR()
 */
 #define _CIDR_               (_W6300_IO_BASE_ + (0x0000 << 8) + WIZCHIP_CREG_BLOCK)
