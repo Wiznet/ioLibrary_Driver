@@ -137,7 +137,9 @@ void DHCP_time_handler(void);
                          never written to the chip. The default does not reset the chip.
                          The client sends a new DISCOVER after about 10 seconds (RFC 2131 3.1).
     @note On the W6100 and W6300 the default ip_assign and ip_update open the network lock
-          (NETLCKR) for the writes and restore it afterwards.
+          (NETLCKR) for the writes and restore it afterwards. On the W5100S, whose NETLCKR
+          cannot be read, a lock shows as writes that did not take; the lock is then opened,
+          the values are written again and the lock is set again.
     @note When the lease is lost (@ref DHCP_IP_LOST) the client itself writes 0.0.0.0 to the
           IP address, subnet mask and gateway registers, whatever callbacks are registered.
 */

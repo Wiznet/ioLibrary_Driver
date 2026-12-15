@@ -1359,16 +1359,27 @@ static int32_t recvfrom_IO_6(uint8_t sn, uint8_t * buf, uint16_t len, uint8_t * 
             //sock_remaiend_size[sn] = (sock_remained_size[sn] << 8) + head[5];
             sock_remained_size[sn] = (sock_remained_size[sn] << 8) + head[5];
             sock_pack_info[sn] = PACK_FIRST;
-            //
-            // Need to packet length check
-            //
-            if (len < sock_remained_size[sn]) {
-                pack_len = len;
-            } else {
-                pack_len = sock_remained_size[sn];
-            }
-            wiz_recv_data(sn, buf, pack_len); // data copy.
         }
+        //
+        // Need to packet length check
+        //
+        // A datagram longer than len is read with several calls, as in UDP
+        // mode: the later calls return the rest and leave addr as it is.
+        if (len < sock_remained_size[sn]) {
+            pack_len = len;
+        } else {
+            pack_len = sock_remained_size[sn];
+        }
+        len = pack_len;
+#if _WIZCHIP_ == 5300
+        if (sock_pack_info[sn] & PACK_FIFOBYTE) {
+            *buf++ = sock_remained_byte[sn];
+            pack_len -= 1;
+            sock_remained_size[sn] -= 1;
+            sock_pack_info[sn] &= ~PACK_FIFOBYTE;
+        }
+#endif
+        wiz_recv_data(sn, buf, pack_len); // data copy.
         break;
     default:
         wiz_recv_ignore(sn, pack_len); // data copy.

@@ -282,9 +282,68 @@ void     reset_DHCP_timeout(void);
 /* Parse message as OFFER and ACK and NACK from DHCP server.*/
 int8_t   parseDHCPMSG(void);
 
+#if _WIZCHIP_ == W5100S
+/* 1 when the registers hold the given values; NULL leaves a register out. */
+static uint8_t dhcp_netregs_are(uint8_t *mac, uint8_t *ip, uint8_t *sn, uint8_t *gw) {
+    uint8_t now[6];
+    if (mac) {
+        getSHAR(now);
+        if (memcmp(now, mac, 6) != 0) {
+            return 0;
+        }
+    }
+    if (ip) {
+        getSIPR(now);
+        if (memcmp(now, ip, 4) != 0) {
+            return 0;
+        }
+    }
+    if (sn) {
+        getSUBR(now);
+        if (memcmp(now, sn, 4) != 0) {
+            return 0;
+        }
+    }
+    if (gw) {
+        getGAR(now);
+        if (memcmp(now, gw, 4) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Called after the writes. NETLCKR of the W5100S is write-only and no register
+   reports the network lock; a lock shows as writes to SHAR, SIPR, SUBR and GAR
+   that did not take (measured on W5100S silicon). The lock is then opened, the
+   values are written again and, when that made them take, the lock is set again. */
+static void dhcp_w5100s_netlock_retry(uint8_t *mac, uint8_t *ip, uint8_t *sn, uint8_t *gw) {
+    if (dhcp_netregs_are(mac, ip, sn, gw)) {
+        return;
+    }
+    NETUNLOCK();
+    if (mac) {
+        setSHAR(mac);
+    }
+    if (ip) {
+        setSIPR(ip);
+    }
+    if (sn) {
+        setSUBR(sn);
+    }
+    if (gw) {
+        setGAR(gw);
+    }
+    if (dhcp_netregs_are(mac, ip, sn, gw)) {
+        NETLOCK();
+    }
+}
+#endif
+
 /* Writes the leased address, subnet mask and gateway to the chip.
-   The W6100 and W6300 ignore writes to these registers while the network lock
-   is set, so the lock is opened for the writes and then restored as it was. */
+   The W6100, W6300 and W5100S ignore writes to these registers while the
+   network lock is set, so the lock is opened for the writes and then restored
+   as it was. */
 static void dhcp_write_netinfo(void) {
 #if (_WIZCHIP_ == W6100) || (_WIZCHIP_ == W6300)
     uint8_t netlocked = (uint8_t)(getSYSR() & SYSR_NETL);
@@ -299,6 +358,8 @@ static void dhcp_write_netinfo(void) {
     if (netlocked) {
         NETLOCK();
     }
+#elif _WIZCHIP_ == W5100S
+    dhcp_w5100s_netlock_retry(NULL, DHCP_allocated_ip, DHCP_allocated_sn, DHCP_allocated_gw);
 #endif
 }
 
@@ -1174,6 +1235,9 @@ void DHCP_init(uint8_t s, uint8_t * buf) {
     if (netlocked) {
         NETLOCK();
     }
+#elif _WIZCHIP_ == W5100S
+    // SHAR, SIPR and GAR again with the network lock opened, if it was set
+    dhcp_w5100s_netlock_retry(DHCP_CHADDR, zeroip, NULL, zeroip);
 #endif
     dhcp_has_lease = 0;
 

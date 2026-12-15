@@ -1503,13 +1503,13 @@ extern "C" {
     @brief magic packet
     @details
 */
-#define IR2_MGC				(1<<1)
+#define IR2_MGC				(1<<0)	///< IR2[0] (WOL in the datasheet)
 
 /** todo
     @brief Magic packet interrupt mask bit
     @details If this bit is set, each socket interrupt is enabled.
 */
-#define IMR2_MGC			(1<<1)
+#define IMR2_MGC			(1<<0)	///< IMR2[0] (WOL in the datasheet)
 
 /** todo
     @brief
@@ -1592,7 +1592,7 @@ extern "C" {
 #define PHYCR_HALF_DUP			(1<<0)
 #define PHYCR_FULL_DUP			(0<<0)
 
-#define PHYCR1_RST				(0<<0)
+#define PHYCR1_RST				(1<<0)	///< PHYCR1[0]: 1 resets the PHY; it clears itself when done
 
 #define	PHYCR1_PWDN_ENABLE		(1<<5)
 #define	PHYCR1_PWDN_DISABLE		(0<<5)
@@ -2294,8 +2294,10 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @sa setPHYRAR()
 */
 //read the value of the phy data input register
+//PHYDIR and PHYDOR hold the high byte at the lower address, as wiz_mdio_write() and
+//wiz_mdio_read() use them (measured on W5100S silicon).
 #define getPHYDIR() \
-		(((uint16_t)WIZCHIP_READ(PHYDIR+1) << 8) + WIZCHIP_READ(PHYDIR))
+		(((uint16_t)WIZCHIP_READ(PHYDIR) << 8) + WIZCHIP_READ(PHYDIR+1))
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -2305,8 +2307,8 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 */
 //write the value of the phy data input register
 #define setPHYDIR(phydir) {\
-		WIZCHIP_WRITE(PHYDIR+1, (uint8_t)(phydir >> 8)); \
-		WIZCHIP_WRITE(PHYDIR, (uint8_t) phydir); \
+		WIZCHIP_WRITE(PHYDIR, (uint8_t)(phydir >> 8)); \
+		WIZCHIP_WRITE(PHYDIR+1, (uint8_t) phydir); \
 	}
 
 /**
@@ -2317,7 +2319,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 */
 //read the value of the phy data output register
 #define getPHYDOR()	\
-		(((uint16_t)WIZCHIP_READ(PHYDOR+1) << 8) + WIZCHIP_READ(PHYDOR))
+		(((uint16_t)WIZCHIP_READ(PHYDOR) << 8) + WIZCHIP_READ(PHYDOR+1))
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -2621,9 +2623,9 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @brief LOCK Chip Information
     @sa CHIPULLOCK()
 */
-/*Network information lock/unlock*/
+/*Network information lock/unlock: NETLCKR 0xC5 locks, 0x3A unlocks*/
 #define NETLOCK()	\
-		WIZCHIP_WRITE(NETLCKR,0x3A)
+		WIZCHIP_WRITE(NETLCKR,0xC5)
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -2631,7 +2633,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @sa CHIPLOCK()
 */
 #define NETUNLOCK()	\
-		WIZCHIP_WRITE(NETLCKR,0xC5)
+		WIZCHIP_WRITE(NETLCKR,0x3A)
 
 /**
     @ingroup Common_register_access_function_W5100S

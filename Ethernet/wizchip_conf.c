@@ -850,6 +850,13 @@ void wizchip_clrinterrupt(intr_kind intr) {
 #if _WIZCHIP_ <= W5100S
     ir |= sir;
     setIR(ir);
+    // The socket bits of IR follow Sn_IR: writing them to IR does not clear
+    // them (measured on W5100S silicon), clearing Sn_IR does.
+    for (ir = 0; ir < _WIZCHIP_SOCK_NUM_; ir++) {
+        if (sir & (0x01 << ir)) {
+            setSn_IR(ir, 0xff);
+        }
+    }
     //A20150601 : For integrating with W5300
 #elif _WIZCHIP_ == W5300
     setIR(((((uint16_t)ir) << 8) | (((uint16_t)sir) & 0x00FF)));
