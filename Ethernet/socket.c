@@ -301,7 +301,10 @@ int8_t socket(uint8_t sn, uint8_t protocol, uint16_t port, uint8_t flag) {
     case Sn_MR_IPRAW4 :
     case Sn_MR_IPRAW6 :
         break;
-#if ( _WIZCHIP_ < 5200 )
+    // The W5100S supports PPPoE through MR_PPPOE and its PPPoE registers, but has no
+    // PPPoE socket mode: an OPEN with Sn_MR 0x05 leaves Sn_SR at SOCK_CLOSED (W5100S
+    // datasheet, Sn_MR; measured on W5100S silicon).
+#if ( _WIZCHIP_ == W5100 )
     case Sn_MR_PPPoE :
         break;
 #endif

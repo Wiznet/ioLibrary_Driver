@@ -1106,6 +1106,10 @@ extern "C" {
     @brief PPPoE
     @details This configures the protocol mode of Socket n.
     @note PPPoE mode should be only used in Socket 0.
+    @note The W5100S supports PPPoE through MR_PPPOE and its PPPoE registers (PTIMER,
+          PMAGIC, PHAR, PSIDR, PMRUR), but not as this socket mode: its Sn_MR lists TCP,
+          UDP, IPRAW and MACRAW only, and an OPEN with 0x05 leaves Sn_SR at SOCK_CLOSED.
+          socket() refuses it with SOCKERR_SOCKMODE.
 */
 #define Sn_MR_PPPoE			0x05 ///< PPPoE
 
