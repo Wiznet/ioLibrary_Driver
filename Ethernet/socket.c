@@ -788,7 +788,7 @@ int32_t recv(uint8_t sn, uint8_t * buf, uint16_t len) { //lihan
 #endif
     //
     CHECK_SOCKNUM();
-    CHECK_SOCKMODE(Sn_MR_TCP);
+    CHECK_TCPMODE();    // W6100/W6300: TCP4, TCP6 and TCPD sockets
     CHECK_SOCKDATA();
 
     recvsize = getSn_RxMAX(sn);

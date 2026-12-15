@@ -1466,7 +1466,7 @@ extern "C" {
     @sa _SYSR_, _WIZCHIP_IO_MODE_BUS_
     @sa getSYSR()
 */
-#define SYSR_IND             (1 << 5)
+#define SYSR_IND             (1 << 1)
 
 /**
     @brief SPI I/F Mode bit of @ref _SYSR_.
@@ -3878,7 +3878,7 @@ void WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, datasize_t len);
 #define setSn_TTL(sn,ttl)       setSn_TTLR(sn,ttl)   ///< For compatible ioLibrary
 #define getSn_TTL(sn)           getSn_TTLR(sn)   ///< For compatible ioLibrary
 
-#define setSn_HOPR(sn,hopr)      setSn_TTLR(sn),(ttlr))
+#define setSn_HOPR(sn,hopr)      setSn_TTLR(sn,hopr)
 #define getSn_HOPR(sn)           getSn_TTLR(sn)
 
 #define setSn_FRGR(sn,frgr) \
