@@ -15,7 +15,9 @@ extern "C" {
 #include <stdint.h>
 
 #define F_APP_TFTP
-#define __TFTP_DEBUG__
+/* Debug output with printf, one line per packet. Off by default; build with
+   -D__TFTP_DEBUG__ to turn it on. */
+// #define __TFTP_DEBUG__
 
 // #define F_STORAGE // If your target support a storage, you have to activate this feature and implement.
 
@@ -67,6 +69,7 @@ extern int dbg_level;
 #define TFTP_BLK_SIZE			512
 #define MAX_MTU_SIZE			1514
 #define FILE_NAME_SIZE			20
+#define TFTP_RRQ_BUF_SIZE		(FILE_NAME_SIZE + 44)	/* read request: opcode, name, mode and option strings (64 with the default FILE_NAME_SIZE) */
 
 //#define __TFTP_DEBUG__
 
@@ -89,10 +92,28 @@ typedef struct tftp_option {
 } TFTP_OPTION;
 
 /* Functions */
+/*
+    @brief Opens the TFTP client socket.
+    @param buf receive buffer of at least MAX_MTU_SIZE bytes, kept until TFTP_exit()
+*/
 void TFTP_init(uint8_t socket, uint8_t *buf);
 void TFTP_exit(void);
+/*
+    @brief TFTP process, to be called from the main loop
+    @details Takes only datagrams from the server address and, once the transfer
+             has started, from the server port of its first reply. A DATA block
+             is taken only with the next block number and at most TFTP_BLK_SIZE
+             bytes; the transfer ends with the first shorter block.
+    @return TFTP_PROGRESS, TFTP_FAIL or TFTP_SUCCESS
+*/
 int TFTP_run(void);
+/*
+    @brief Requests filename from the server (host byte order address).
+    @details The name has at most FILE_NAME_SIZE - 1 characters; a longer one
+             is refused and TFTP_run() returns TFTP_FAIL.
+*/
 void TFTP_read_request(uint32_t server_ip, uint8_t *filename);
+/* @brief To be called every second */
 void tftp_timeout_handler(void);
 
 #ifdef __cplusplus

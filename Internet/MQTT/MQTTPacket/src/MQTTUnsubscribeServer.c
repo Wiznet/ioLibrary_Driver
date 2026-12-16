@@ -40,23 +40,40 @@ int MQTTDeserialize_unsubscribe(unsigned char* dup, unsigned short* packetid, in
     int mylen = 0;
 
     FUNC_ENTRY;
+    if (len < 2) {
+        goto exit;    /* not even a fixed header */
+    }
     header.byte = readChar(&curdata);
     if (header.bits.type != UNSUBSCRIBE) {
         goto exit;
     }
     *dup = header.bits.dup;
 
-    curdata += (rc = MQTTPacket_decodeBuf(curdata, &mylen)); /* read remaining length */
+    if (!readMQTTRemainingLength(&curdata, buf + len, &mylen)) {
+        goto exit;    /* the remaining length runs past the buffer */
+    }
+    if (mylen > len - (int)(curdata - buf)) {
+        goto exit;    /* longer than the buffer */
+    }
     enddata = curdata + mylen;
+    if (enddata - curdata < 2) {
+        goto exit;
+    }
 
     *packetid = readInt(&curdata);
 
     *count = 0;
     while (curdata < enddata) {
+        if (*count >= maxcount) {
+            goto exit;    /* more topic filters than the array holds */
+        }
         if (!readMQTTLenString(&topicFilters[*count], &curdata, enddata)) {
             goto exit;
         }
         (*count)++;
+    }
+    if (*count == 0) {
+        goto exit;    /* an UNSUBSCRIBE has at least one topic filter */
     }
 
     rc = 1;

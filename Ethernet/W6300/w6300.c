@@ -126,9 +126,9 @@ void WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, datasize_t len) {
     ADDR = (uint16_t)((AddrSel & 0x00ffff00) >> 8);
     WIZCHIP.IF.QSPI._write_qspi(opcode, ADDR, pBuf, len);//by_lihan
     //qspi_write_buf(opcode, ADDR, pBuf, len);
+#endif
     WIZCHIP.CS._deselect();
     WIZCHIP_CRITICAL_EXIT();
-#endif
 }
 
 void WIZCHIP_READ_BUF(uint32_t AddrSel, uint8_t* pBuf, datasize_t len) {
@@ -151,9 +151,9 @@ void WIZCHIP_READ_BUF(uint32_t AddrSel, uint8_t* pBuf, datasize_t len) {
     ADDR = (uint16_t)((AddrSel & 0x00ffff00) >> 8);
     WIZCHIP.IF.QSPI._read_qspi(opcode, ADDR, pBuf, len);//by_lihan
     //qspi_read_buf(opcode, ADDR, pBuf, len);
+#endif
     WIZCHIP.CS._deselect();
     WIZCHIP_CRITICAL_EXIT();
-#endif
 }
 
 uint16_t getSn_TX_FSR(uint8_t sn) {
@@ -251,17 +251,32 @@ void wiz_delay_ms(uint32_t milliseconds) {
 /// @cond DOXY_APPLY_CODE
 #if (_PHY_IO_MODE_ == _PHY_IO_MODE_MII_)
 /// @endcond
+/* Waits for an MDIO command; bounded by WIZCHIP_WAIT_LIMIT reads, so that a
+   chip that does not answer cannot hang the caller (report v1.1). */
+uint8_t wiz_mdio_timeout = 0;
+
+static void wiz_mdio_wait(void) {
+    uint32_t n = 0;
+    wiz_mdio_timeout = 0;
+    while (getPHYACR()) { //wait for command complete
+        if ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT)) {
+            wiz_mdio_timeout = 1;
+            break;
+        }
+    }
+}
+
 void wiz_mdio_write(uint8_t phyregaddr, uint16_t var) {
     setPHYRAR(phyregaddr);
     setPHYDIR(var);
     setPHYACR(PHYACR_WRITE);
-    while (getPHYACR()); //wait for command complete
+    wiz_mdio_wait();
 }
 
 uint16_t wiz_mdio_read(uint8_t phyregaddr) {
     setPHYRAR(phyregaddr);
     setPHYACR(PHYACR_READ);
-    while (getPHYACR()); //wait for command complete
+    wiz_mdio_wait();
     return getPHYDOR();
 }
 /// @cond DOXY_APPLY_CODE

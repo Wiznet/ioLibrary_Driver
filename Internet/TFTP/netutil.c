@@ -34,7 +34,7 @@ int8_t* inet_ntoa_pad(uint32_t addr) {
     Converts a string containing an (Ipv4) Internet Protocol decimal dotted address into a 32bit address.
 
     @param addr Dotted Decimal Format string.
-    @return 32bit address.
+    @return 32bit address, or 0 when the string is longer than 29 characters or has fewer than four parts.
 */
 uint32_t inet_addr(uint8_t* addr) {
     int8_t i;
@@ -42,11 +42,17 @@ uint32_t inet_addr(uint8_t* addr) {
     int8_t taddr[30];
     int8_t * nexttok;
     int32_t num;
+    if (memchr(addr, 0, sizeof(taddr)) == NULL) {
+        return 0;
+    }
     strcpy((char*)taddr, (char*)addr);
 
     nexttok = taddr;
     for (i = 0; i < 4 ; i++) {
         nexttok = (int8_t*)strtok((char*)nexttok, ".");
+        if (nexttok == NULL) {
+            return 0;
+        }
         if (nexttok[0] == '0' && nexttok[1] == 'x') {
             num = strtol((char*)nexttok + 2, NULL, 16);
         } else {

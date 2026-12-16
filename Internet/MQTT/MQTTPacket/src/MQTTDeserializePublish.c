@@ -42,15 +42,23 @@ int MQTTDeserialize_publish(unsigned char* dup, int* qos, unsigned char* retaine
     int mylen = 0;
 
     FUNC_ENTRY;
+    if (buflen < 2) {
+        goto exit;    /* not even a fixed header */
+    }
     header.byte = readChar(&curdata);
-    if (header.bits.type != PUBLISH) {
+    if ((header.bits.type != PUBLISH) || (header.bits.qos == 3)) {
         goto exit;
     }
     *dup = header.bits.dup;
     *qos = header.bits.qos;
     *retained = header.bits.retain;
 
-    curdata += (rc = MQTTPacket_decodeBuf(curdata, &mylen)); /* read remaining length */
+    if (!readMQTTRemainingLength(&curdata, buf + buflen, &mylen)) {
+        goto exit;    /* the remaining length runs past the buffer */
+    }
+    if (mylen > buflen - (int)(curdata - buf)) {
+        goto exit;    /* longer than the buffer */
+    }
     enddata = curdata + mylen;
 
     if (!readMQTTLenString(topicName, &curdata, enddata) ||
@@ -59,6 +67,9 @@ int MQTTDeserialize_publish(unsigned char* dup, int* qos, unsigned char* retaine
     }
 
     if (*qos > 0) {
+        if (enddata - curdata < 2) {
+            goto exit;    /* no packet identifier */
+        }
         *packetid = readInt(&curdata);
     }
 
@@ -89,11 +100,19 @@ int MQTTDeserialize_ack(unsigned char* packettype, unsigned char* dup, unsigned 
     int mylen;
 
     FUNC_ENTRY;
+    if (buflen < 2) {
+        goto exit;    /* not even a fixed header */
+    }
     header.byte = readChar(&curdata);
     *dup = header.bits.dup;
     *packettype = header.bits.type;
 
-    curdata += (rc = MQTTPacket_decodeBuf(curdata, &mylen)); /* read remaining length */
+    if (!readMQTTRemainingLength(&curdata, buf + buflen, &mylen)) {
+        goto exit;    /* the remaining length runs past the buffer */
+    }
+    if (mylen > buflen - (int)(curdata - buf)) {
+        goto exit;    /* longer than the buffer */
+    }
     enddata = curdata + mylen;
 
     if (enddata - curdata < 2) {

@@ -44,7 +44,7 @@
 #include "wizchip_conf.h"
 #include "socket.h"
 
-unsigned long MilliTimer;
+volatile unsigned long MilliTimer;    // changed by the 1 ms tick interrupt
 
 /*
     @brief MQTT MilliTimer handler
@@ -64,12 +64,25 @@ void TimerInit(Timer* timer) {
 }
 
 /*
+    MilliTimer as one value. On an 8- or 16-bit MCU a 32-bit read takes
+    several accesses, and the 1 ms interrupt may change MilliTimer between
+    them; two reads that agree were not split by it.
+*/
+static unsigned long milli_now(void) {
+    unsigned long t;
+    do {
+        t = MilliTimer;
+    } while (t != MilliTimer);
+    return t;
+}
+
+/*
     @brief expired Timer
     @param  timer : pointer to a Timer structure
            that contains the configuration information for the Timer.
 */
 char TimerIsExpired(Timer* timer) {
-    long left = timer->end_time - MilliTimer;
+    long left = timer->end_time - milli_now();
     return (left < 0);
 }
 
@@ -80,7 +93,7 @@ char TimerIsExpired(Timer* timer) {
            timeout : setting timeout millisecond.
 */
 void TimerCountdownMS(Timer* timer, unsigned int timeout) {
-    timer->end_time = MilliTimer + timeout;
+    timer->end_time = milli_now() + timeout;
 }
 
 /*
@@ -90,7 +103,8 @@ void TimerCountdownMS(Timer* timer, unsigned int timeout) {
            timeout : setting timeout millisecond.
 */
 void TimerCountdown(Timer* timer, unsigned int timeout) {
-    timer->end_time = MilliTimer + (timeout * 1000);
+    // unsigned long: timeout * 1000 overflows a 16-bit unsigned int above 65 s
+    timer->end_time = milli_now() + ((unsigned long)timeout * 1000UL);
 }
 
 /*
@@ -99,7 +113,7 @@ void TimerCountdown(Timer* timer, unsigned int timeout) {
            that contains the configuration information for the Timer.
 */
 int TimerLeftMS(Timer* timer) {
-    long left = timer->end_time - MilliTimer;
+    long left = timer->end_time - milli_now();
     return (left < 0) ? 0 : left;
 }
 
@@ -123,15 +137,23 @@ void NewNetwork(Network* n, int sn) {
            that contains the configuration information for the Network.
            buffer : pointer to a read buffer.
            len : buffer length.
-    @retval received data length or SOCKERR code
+    @retval received data length, 0 when nothing has been received yet, or a
+            negative SOCKERR code when the connection is gone
+    @note Does not wait: the client waits for the rest of a packet itself.
 */
 int w5x00_read(Network* n, unsigned char* buffer, int len, long time) {
+    uint8_t sr = getSn_SR(n->my_socket);
 
-    if ((getSn_SR(n->my_socket) == SOCK_ESTABLISHED) && (getSn_RX_RSR(n->my_socket) > 0)) {
-        return recv(n->my_socket, buffer, len);
+    if ((sr == SOCK_ESTABLISHED) || (sr == SOCK_CLOSE_WAIT)) {
+        if (getSn_RX_RSR(n->my_socket) > 0) {
+            return recv(n->my_socket, buffer, (len > 0xFFFF) ? 0xFFFF : len);
+        }
+        if (sr == SOCK_ESTABLISHED) {
+            return 0;       // nothing received yet
+        }
     }
 
-    return SOCK_ERROR;
+    return SOCKERR_SOCKSTATUS;  // closed, or closed by the peer with nothing left to read
 }
 
 /*
@@ -140,23 +162,45 @@ int w5x00_read(Network* n, unsigned char* buffer, int len, long time) {
            that contains the configuration information for the Network.
            buffer : pointer to a read buffer.
            len : buffer length.
-    @retval length of data sent or SOCKERR code
+    @retval length of data sent, 0 when there is no room in the TX buffer yet,
+            or a negative SOCKERR code when the connection is gone
+    @note Writes at most the free TX buffer space, so that the client's timer,
+          not the peer's window, bounds the wait.
 */
 int w5x00_write(Network* n, unsigned char* buffer, int len, long time) {
-    if (getSn_SR(n->my_socket) == SOCK_ESTABLISHED) {
-        return send(n->my_socket, buffer, len);
-    }
+    uint32_t room;
 
-    return SOCK_ERROR;
+    if (getSn_SR(n->my_socket) != SOCK_ESTABLISHED) {
+        return SOCKERR_SOCKSTATUS;
+    }
+    room = getSn_TX_FSR(n->my_socket);
+    if (room == 0) {
+        return 0;
+    }
+    if ((uint32_t)len > room) {
+        len = (int)room;
+    }
+    return send(n->my_socket, buffer, (len > 0xFFFF) ? 0xFFFF : len);
 }
 
 /*
     @brief disconnect function
     @param  n : pointer to a Network structure
            that contains the configuration information for the Network.
+    @note Sends the disconnect request (FIN) and returns at once; the chip
+          finishes the close. A peer that never closes its side cannot block
+          the caller (the client calls this when a session fails).
+          ConnectNetwork() may be called right after. The socket's I/O mode
+          is restored afterwards.
 */
 void w5x00_disconnect(Network* n) {
+    uint8_t saved = SOCK_IO_BLOCK;
+    uint8_t mode = SOCK_IO_NONBLOCK;
+
+    ctlsocket(n->my_socket, CS_GET_IOMODE, &saved);
+    ctlsocket(n->my_socket, CS_SET_IOMODE, &mode);
     disconnect(n->my_socket);
+    ctlsocket(n->my_socket, CS_SET_IOMODE, &saved);
 }
 
 /*
@@ -168,7 +212,7 @@ void w5x00_disconnect(Network* n) {
     @retval SOCKOK code or SOCKERR code
 */
 int ConnectNetwork(Network* n, uint8_t* ip, uint16_t port) {
-    uint16_t myport = 12345;
+    uint16_t myport = sock_random_port(n->my_socket);   // was the fixed port 12345
 
     if (socket(n->my_socket, Sn_MR_TCP, myport, 0) != n->my_socket) {
         return SOCK_ERROR;

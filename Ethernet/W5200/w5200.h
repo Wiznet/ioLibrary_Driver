@@ -1240,7 +1240,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define setMR(mr) 	WIZCHIP_WRITE(MR,mr)
 #else
-#define setMR(mr)    (*((uint8_t*)MR) = mr)
+#define setMR(mr)    (*((volatile uint8_t*)MR) = mr)
 #endif
 
 /**
@@ -1252,7 +1252,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define getMR() 		WIZCHIP_READ(MR)
 #else
-#define getMR()      (*(uint8_t*)MR)
+#define getMR()      (*(volatile uint8_t*)MR)
 #endif
 
 /**

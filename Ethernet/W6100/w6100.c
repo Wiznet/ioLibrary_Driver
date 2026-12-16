@@ -169,7 +169,7 @@ void WIZCHIP_READ_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len) {
         WIZCHIP.IF.SPI._write_byte(tAD[0]);
         WIZCHIP.IF.SPI._write_byte(tAD[1]);
         WIZCHIP.IF.SPI._write_byte(tAD[2]);
-        for (i = 0; i < len; len++) {
+        for (i = 0; i < len; i++) {
             pBuf[i] = WIZCHIP.IF.SPI._read_byte();
         }
     } else {
@@ -251,17 +251,32 @@ void wiz_delay_ms(uint32_t milliseconds) {
 /// @cond DOXY_APPLY_CODE
 #if (_PHY_IO_MODE_ == _PHY_IO_MODE_MII_)
 /// @endcond
+/* Waits for an MDIO command; bounded by WIZCHIP_WAIT_LIMIT reads, so that a
+   chip that does not answer cannot hang the caller (report v1.1). */
+uint8_t wiz_mdio_timeout = 0;
+
+static void wiz_mdio_wait(void) {
+    uint32_t n = 0;
+    wiz_mdio_timeout = 0;
+    while (getPHYACR()) { //wait for command complete
+        if ((WIZCHIP_WAIT_LIMIT != 0) && (++n >= WIZCHIP_WAIT_LIMIT)) {
+            wiz_mdio_timeout = 1;
+            break;
+        }
+    }
+}
+
 void wiz_mdio_write(uint8_t phyregaddr, uint16_t var) {
     setPHYRAR(phyregaddr);
     setPHYDIR(var);
     setPHYACR(PHYACR_WRITE);
-    while (getPHYACR()); //wait for command complete
+    wiz_mdio_wait();
 }
 
 uint16_t wiz_mdio_read(uint8_t phyregaddr) {
     setPHYRAR(phyregaddr);
     setPHYACR(PHYACR_READ);
-    while (getPHYACR()); //wait for command complete
+    wiz_mdio_wait();
     return getPHYDOR();
 }
 /// @cond DOXY_APPLY_CODE

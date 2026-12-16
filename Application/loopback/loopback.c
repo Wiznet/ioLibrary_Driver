@@ -245,18 +245,18 @@ int32_t loopback_udpc(uint8_t sn, uint8_t* buf, uint8_t* destip, uint16_t destpo
     case SOCK_UDP :
         // sendto(sn, strtest, strlen(strtest), destip, destport);
         if ((size = getSn_RX_RSR(sn)) > 0) {
-            if (size > DATA_BUF_SIZE) {
-                size = DATA_BUF_SIZE;
+            if (size > DATA_BUF_SIZE - 1) {
+                size = DATA_BUF_SIZE - 1;     // room for the terminator below
             }
             ret = recvfrom(sn, buf, size, destip, (uint16_t*)&destport);
-            buf[ret] = 0x00;
-            printf("recv form[%d.%d.%d.%d][%d]: %s\n", destip[0], destip[1], destip[2], destip[3], destport, buf);
             if (ret <= 0) {
 #ifdef _LOOPBACK_DEBUG_
                 printf("%d: recvfrom error. %ld\r\n", sn, ret);
 #endif
                 return ret;
             }
+            buf[ret] = 0x00;
+            printf("recv form[%d.%d.%d.%d][%d]: %s\n", destip[0], destip[1], destip[2], destip[3], destport, buf);
             size = (uint16_t) ret;
             sentsize = 0;
             while (sentsize != size) {
@@ -546,13 +546,13 @@ int32_t loopback_tcps(uint8_t sn, uint8_t* buf, uint16_t port) {
 #endif
         switch (loopback_mode) {
         case AS_IPV4:
-            tmp = socket(sn, Sn_MR_TCP4, port, SOCK_IO_NONBLOCK);
+            tmp = socket(sn, Sn_MR_TCP4, port, SF_IO_NONBLOCK);
             break;
         case AS_IPV6:
-            tmp = socket(sn, Sn_MR_TCP6, port, SOCK_IO_NONBLOCK);
+            tmp = socket(sn, Sn_MR_TCP6, port, SF_IO_NONBLOCK);
             break;
         case AS_IPDUAL:
-            tmp = socket(sn, Sn_MR_TCPD, port, SOCK_IO_NONBLOCK);
+            tmp = socket(sn, Sn_MR_TCPD, port, SF_IO_NONBLOCK);
             break;
         default:
             break;
@@ -808,13 +808,13 @@ int32_t loopback_tcpc(uint8_t sn, uint8_t* buf, uint8_t* destip, uint16_t destpo
     case SOCK_CLOSED:
         switch (loopback_mode) {
         case AS_IPV4:
-            tmp = socket(sn, Sn_MR_TCP4, any_port++, SOCK_IO_NONBLOCK);
+            tmp = socket(sn, Sn_MR_TCP4, any_port++, SF_IO_NONBLOCK);
             break;
         case AS_IPV6:
-            tmp = socket(sn, Sn_MR_TCP6, any_port++, SOCK_IO_NONBLOCK);
+            tmp = socket(sn, Sn_MR_TCP6, any_port++, SF_IO_NONBLOCK);
             break;
         case AS_IPDUAL:
-            tmp = socket(sn, Sn_MR_TCPD, any_port++, SOCK_IO_NONBLOCK);
+            tmp = socket(sn, Sn_MR_TCPD, any_port++, SF_IO_NONBLOCK);
             break;
         default:
             break;
@@ -929,13 +929,13 @@ int32_t loopback_udps(uint8_t sn, uint8_t* buf, uint16_t port) {
 
         switch (loopback_mode) {
         case AS_IPV4:
-            socket(sn, Sn_MR_UDP4, port, SOCK_IO_NONBLOCK);
+            socket(sn, Sn_MR_UDP4, port, SF_IO_NONBLOCK);
             break;
         case AS_IPV6:
-            socket(sn, Sn_MR_UDP6, port, SOCK_IO_NONBLOCK);
+            socket(sn, Sn_MR_UDP6, port, SF_IO_NONBLOCK);
             break;
         case AS_IPDUAL:
-            socket(sn, Sn_MR_UDPD, port, SOCK_IO_NONBLOCK);
+            socket(sn, Sn_MR_UDPD, port, SF_IO_NONBLOCK);
             break;
         }
         printf("%d:Opened, UDP loopback, port [%d] as %s\r\n", sn, port, mode_msg);
@@ -970,18 +970,18 @@ int32_t loopback_udpc(uint8_t sn, uint8_t* buf, uint8_t* destip, uint16_t destpo
     case SOCK_UDP :
         // sendto(sn, strtest, strlen(strtest), destip, destport);
         if ((size = getSn_RX_RSR(sn)) > 0) {
-            if (size > DATA_BUF_SIZE) {
-                size = DATA_BUF_SIZE;
+            if (size > DATA_BUF_SIZE - 1) {
+                size = DATA_BUF_SIZE - 1;     // room for the terminator below
             }
             ret = recvfrom(sn, buf, size, destip, (uint16_t*)&destport, &addr_len);
-            buf[ret] = 0x00;
-            printf("recv form[%d.%d.%d.%d][%d]: %s\n", destip[0], destip[1], destip[2], destip[3], destport, buf);
             if (ret <= 0) {
 #ifdef _LOOPBACK_DEBUG_
                 printf("%d: recvfrom error. %ld\r\n", sn, ret);
 #endif
                 return ret;
             }
+            buf[ret] = 0x00;
+            printf("recv form[%d.%d.%d.%d][%d]: %s\n", destip[0], destip[1], destip[2], destip[3], destport, buf);
             size = (uint16_t) ret;
             sentsize = 0;
             while (sentsize != size) {
@@ -1003,13 +1003,13 @@ int32_t loopback_udpc(uint8_t sn, uint8_t* buf, uint8_t* destip, uint16_t destpo
 
         switch (loopback_mode) {
         case AS_IPV4:
-            socket(sn, Sn_MR_UDP4, destport, SOCK_IO_NONBLOCK);
+            socket(sn, Sn_MR_UDP4, destport, SF_IO_NONBLOCK);
             break;
         case AS_IPV6:
-            socket(sn, Sn_MR_UDP6, destport, SOCK_IO_NONBLOCK);
+            socket(sn, Sn_MR_UDP6, destport, SF_IO_NONBLOCK);
             break;
         case AS_IPDUAL:
-            socket(sn, Sn_MR_UDPD, destport, SOCK_IO_NONBLOCK);
+            socket(sn, Sn_MR_UDPD, destport, SF_IO_NONBLOCK);
             break;
         }
         printf("%d:Opened, UDP loopback, port [%d] as %s\r\n", sn, destport, mode_msg);

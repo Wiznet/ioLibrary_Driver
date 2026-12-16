@@ -95,6 +95,12 @@ int MQTTPacket_len(int rem_len) {
 }
 
 
+/*
+    MQTTPacket_decodeBuf() reads through this static pointer, so it is not
+    reentrant: an application that calls it from several tasks must serialise
+    the calls. The client and the deserialisers no longer use it; they call
+    readMQTTRemainingLength().
+*/
 static unsigned char* bufptr;
 
 int bufchar(unsigned char* c, int count) {
@@ -110,6 +116,33 @@ int bufchar(unsigned char* c, int count) {
 int MQTTPacket_decodeBuf(unsigned char* buf, int* value) {
     bufptr = buf;
     return MQTTPacket_decode(bufchar, value);
+}
+
+
+/**
+    Reads the remaining length of a packet from the input buffer, without
+    reading at or past enddata
+    @param pptr pointer to the input buffer - incremented by the number of bytes used
+    @param enddata pointer to the end of the data in the buffer
+    @param value the decoded length returned
+    @return 1 if successful, 0 if the length runs past enddata or has more than 4 bytes
+*/
+int readMQTTRemainingLength(unsigned char** pptr, unsigned char* enddata, int* value) {
+    int len = 0;
+    int multiplier = 1;
+    unsigned char c;
+
+    *value = 0;
+    do {
+        if ((len == MAX_NO_OF_REMAINING_LENGTH_BYTES) || (*pptr + len >= enddata)) {
+            return 0;
+        }
+        c = (*pptr)[len++];
+        *value += (c & 127) * multiplier;
+        multiplier *= 128;
+    } while ((c & 128) != 0);
+    *pptr += len;
+    return 1;
 }
 
 

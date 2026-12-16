@@ -59,15 +59,20 @@ int MQTTDeserialize_connect(MQTTPacket_connectData* data, unsigned char* buf, in
     int mylen = 0;
 
     FUNC_ENTRY;
+    if (len < 2) {
+        goto exit;    /* not even a fixed header */
+    }
     header.byte = readChar(&curdata);
     if (header.bits.type != CONNECT) {
         goto exit;
     }
 
-    curdata += MQTTPacket_decodeBuf(curdata, &mylen); /* read remaining length */
+    if (!readMQTTRemainingLength(&curdata, buf + len, &mylen)) {
+        goto exit;    /* the remaining length runs past the buffer */
+    }
 
     if (!readMQTTLenString(&Protocol, &curdata, enddata) ||
-            enddata - curdata < 0) { /* do we have enough data to read the protocol version byte? */
+            enddata - curdata < 4) { /* do we have enough data to read the version, flags and keep alive? */
         goto exit;
     }
 

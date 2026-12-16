@@ -62,16 +62,57 @@ extern "C" {
 */
 //#define _DNS_DEBUG_
 
+/*
+    @brief Size of the DNS message buffer
+    @details The buffer given to DNS_init() must hold MAX_DNS_BUF_SIZE bytes.
+             A reply longer than this is read only up to this size, so an address
+             record past it is not found. DNS replies over UDP are at most 512 bytes
+             (RFC 1035); build with -DMAX_DNS_BUF_SIZE=512, and give DNS_init() a
+             512-byte buffer, to handle every reply.
+*/
+#ifndef MAX_DNS_BUF_SIZE
 #define	MAX_DNS_BUF_SIZE	256		///< maximum size of DNS buffer. */
+#endif
+#if (MAX_DNS_BUF_SIZE < 64) || (MAX_DNS_BUF_SIZE > 1472)
+#error "MAX_DNS_BUF_SIZE must be 64 to 1472"
+#endif
 /*
     @brief Maxium length of your queried Domain name
-    @todo SHOULD BE defined it equal as or greater than your Domain name lenght + null character(1)
-    @note SHOULD BE careful to stack overflow because it is allocated 1.5 times as MAX_DOMAIN_NAME in stack.
+    @note Kept for compatibility. DNS_run() no longer uses it: it accepts host
+          names of up to 253 characters whose query fits in @ref MAX_DNS_BUF_SIZE
+          (238 characters with the default 256-byte buffer).
 */
 #define  MAX_DOMAIN_NAME   128       // for example "www.google.com"
 
+/*
+    @brief Accept DNS replies from any source address.
+    @details By default DNS_run() drops replies whose source address is not the
+             dns_ip it queried. Define it as 1 only for networks where the server
+             answers from another address; the source port, the transaction ID
+             and the question are still checked.
+*/
+#ifndef DNS_SKIP_SERVER_IP_CHECK
+#define DNS_SKIP_SERVER_IP_CHECK 0
+#endif
+
+/*
+    @brief Retries and wait time of DNS_run()
+    @details Both can be set at build time (for example -DDNS_WAIT_TIME=2).
+             DNS_run() returns at the latest after
+             (@ref MAX_DNS_RETRY + 1) * @ref DNS_WAIT_TIME seconds.
+*/
+#ifndef MAX_DNS_RETRY
 #define	MAX_DNS_RETRY     2        ///< Requery Count
+#endif
+#ifndef DNS_WAIT_TIME
 #define	DNS_WAIT_TIME     3        ///< Wait response time. unit 1s.
+#endif
+#if (MAX_DNS_RETRY < 0) || (MAX_DNS_RETRY > 255)
+#error "MAX_DNS_RETRY must be 0 to 255"
+#endif
+#if (DNS_WAIT_TIME < 1)
+#error "DNS_WAIT_TIME must be at least 1 second"
+#endif
 
 #define	IPPORT_DOMAIN     53       ///< DNS server port number
 
@@ -79,22 +120,37 @@ extern "C" {
 /*
     @brief DNS process initialize
     @param s   : Socket number for DNS
-    @param buf : Buffer for DNS message
+    @param buf : Buffer for DNS message, at least @ref MAX_DNS_BUF_SIZE bytes
 */
 void DNS_init(uint8_t s, uint8_t * buf);
 
 /*
     @brief DNS process
-    @details Send DNS query and receive DNS response
+    @details Send DNS query and receive DNS response.
+             Only a reply from dns_ip, port 53, with the query's transaction ID
+             and question is accepted (see @ref DNS_SKIP_SERVER_IP_CHECK). Other
+             datagrams are dropped while waiting.
     @param dns_ip        : DNS server ip
-    @param name          : Domain name to be queryed
-    @param ip_from_dns   : IP address from DNS server
-    @return  -1 : failed. @ref MAX_DOMIN_NAME is too small \n
-             0 : failed  (Timeout or Parse error)\n
+    @param name          : Domain name to be queryed. Labels of 1 to 63 characters, one trailing dot allowed.
+    @param ip_from_dns   : IP address from DNS server. Written only when 1 is returned.
+    @return  -1 : failed. The name is not a valid host name or its query does not fit in @ref MAX_DNS_BUF_SIZE \n
+             0 : failed  (Timeout, server error, or no IPv4 address in the reply)\n
              1 : success
-    @note This funtion blocks until success or fail. max time = @ref MAX_DNS_RETRY * @ref DNS_WAIT_TIME
+    @note This funtion blocks until success or fail. max time = (@ref MAX_DNS_RETRY + 1) * @ref DNS_WAIT_TIME
 */
 int8_t DNS_run(uint8_t * dns_ip, uint8_t * name, uint8_t * ip_from_dns);
+
+/*
+    @brief Register a random number source for DNS transaction IDs and source ports.
+    @param rand16 : function returning 16 random bits, from a hardware RNG or a CSPRNG.
+                    NULL restores the default: the library's source, see reg_wizchip_rand_cbfunc().
+    @note Without a DNS-only source, the one registered with reg_wizchip_rand_cbfunc() is used,
+          and without that one rand() of the C library. rand() is predictable, so the ID and
+          the port are then predictable, and only the source address check protects against
+          forged replies from off the path. Neither stops an attacker who can see the query;
+          use server authentication (for example TLS) where that matters.
+*/
+void reg_dns_rand_cbfunc(uint16_t (*rand16)(void));
 
 /*
     @brief DNS 1s Tick Timer handler

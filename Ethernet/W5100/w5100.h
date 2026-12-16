@@ -66,7 +66,7 @@ extern "C" {
 #if (_WIZCHIP_IO_MODE_ == _WIZCHIP_IO_MODE_BUS_DIR_)
 #define _W5100_IO_BASE_     _WIZCHIP_IO_BASE_
 #elif (_WIZCHIP_IO_MODE_ == _WIZCHIP_IO_MODE_BUS_INDIR_)
-#define IDM_OR             ((_WIZCHIP_IO_BASE  + 0x0000))
+#define IDM_OR             ((_WIZCHIP_IO_BASE_ + 0x0000))
 #define IDM_AR0            ((_WIZCHIP_IO_BASE_ + 0x0001))
 #define IDM_AR1            ((_WIZCHIP_IO_BASE_ + 0x0002))
 #define IDM_DR             ((_WIZCHIP_IO_BASE_ + 0x0003))
@@ -1110,7 +1110,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define setMR(mr) 	WIZCHIP_WRITE(MR,mr)
 #else
-#define setMR(mr)    (*((uint8_t*)MR) = mr)
+#define setMR(mr)    (*((volatile uint8_t*)MR) = mr)
 #endif
 
 /**
@@ -1122,7 +1122,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define getMR() 		WIZCHIP_READ(MR)
 #else
-#define getMR()      (*(uint8_t*)MR)
+#define getMR()      (*(volatile uint8_t*)MR)
 #endif
 
 /**
@@ -1279,7 +1279,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @sa getRMSR()
 */
 #define setRMSR(rmsr)   \
-      WIZCHIP_WRITE(RMSR) // Receicve Memory Size
+      WIZCHIP_WRITE(RMSR, rmsr) // Receicve Memory Size
 
 /**
     @ingroup Common_register_access_function_W5100
@@ -1288,15 +1288,15 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @sa setRMSR()
 */
 #define getRMSR()   \
-      WIZCHIP_READ() // Receicve Memory Size
+      WIZCHIP_READ(RMSR) // Receicve Memory Size
 
 /**
     @ingroup Common_register_access_function_W5100
     @brief Get \ref TMSR register
     @sa getTMSR()
 */
-#define setTMSR(rmsr)   \
-      WIZCHIP_WRITE(TMSR) // Receicve Memory Size
+#define setTMSR(tmsr)   \
+      WIZCHIP_WRITE(TMSR, tmsr) // Transmit Memory Size
 
 /**
     @ingroup Common_register_access_function_W5100
@@ -1304,6 +1304,8 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @return uint8_t. Value of @ref TMSR register.
     @sa setTMSR()
 */
+#define getTMSR()   \
+      WIZCHIP_READ(TMSR) // Transmit Memory Size
 
 
 /**

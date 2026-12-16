@@ -1466,7 +1466,7 @@ extern "C" {
     @sa _SYSR_, _WIZCHIP_IO_MODE_BUS_
     @sa getSYSR()
 */
-#define SYSR_IND             (1 << 5)
+#define SYSR_IND             (1 << 1)
 
 /**
     @brief SPI I/F Mode bit of @ref _SYSR_.
@@ -3878,7 +3878,7 @@ void WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, datasize_t len);
 #define setSn_TTL(sn,ttl)       setSn_TTLR(sn,ttl)   ///< For compatible ioLibrary
 #define getSn_TTL(sn)           getSn_TTLR(sn)   ///< For compatible ioLibrary
 
-#define setSn_HOPR(sn,hopr)      setSn_TTLR(sn),(ttlr))
+#define setSn_HOPR(sn,hopr)      setSn_TTLR(sn,hopr)
 #define getSn_HOPR(sn)           getSn_TTLR(sn)
 
 #define setSn_FRGR(sn,frgr) \
@@ -4086,6 +4086,12 @@ void wiz_mdio_write(uint8_t phyregaddr, uint16_t var);
     @note In order to use it, You should define @ref _PHY_IO_MODE_ to @ref _PHY_IO_MODE_MII_.
 */
 uint16_t wiz_mdio_read(uint8_t phyregaddr);
+
+/**
+    @brief 1 when the last MDIO command did not complete within @ref WIZCHIP_WAIT_LIMIT reads.
+    @details The chip did not answer (report v1.1); the value read is then not valid.
+*/
+extern uint8_t wiz_mdio_timeout;
 /// @cond DOXY_APPLY_CODE
 #endif
 /// @endcond

@@ -67,7 +67,7 @@ extern "C" {
 #if (_WIZCHIP_IO_MODE_ == _WIZCHIP_IO_MODE_BUS_DIR_)
 #define _W5100S_IO_BASE_     _WIZCHIP_IO_BASE_
 #elif (_WIZCHIP_IO_MODE_ == _WIZCHIP_IO_MODE_BUS_INDIR_)
-#define IDM_OR             ((_WIZCHIP_IO_BASE  + 0x0000))
+#define IDM_OR             ((_WIZCHIP_IO_BASE_ + 0x0000))
 #define IDM_AR0            ((_WIZCHIP_IO_BASE_ + 0x0001))
 #define IDM_AR1            ((_WIZCHIP_IO_BASE_ + 0x0002))
 #define IDM_DR             ((_WIZCHIP_IO_BASE_ + 0x0003))
@@ -1106,6 +1106,10 @@ extern "C" {
     @brief PPPoE
     @details This configures the protocol mode of Socket n.
     @note PPPoE mode should be only used in Socket 0.
+    @note The W5100S supports PPPoE through MR_PPPOE and its PPPoE registers (PTIMER,
+          PMAGIC, PHAR, PSIDR, PMRUR), but not as this socket mode: its Sn_MR lists TCP,
+          UDP, IPRAW and MACRAW only, and an OPEN with 0x05 leaves Sn_SR at SOCK_CLOSED.
+          socket() refuses it with SOCKERR_SOCKMODE.
 */
 #define Sn_MR_PPPoE			0x05 ///< PPPoE
 
@@ -1503,13 +1507,13 @@ extern "C" {
     @brief magic packet
     @details
 */
-#define IR2_MGC				(1<<1)
+#define IR2_MGC				(1<<0)	///< IR2[0] (WOL in the datasheet)
 
 /** todo
     @brief Magic packet interrupt mask bit
     @details If this bit is set, each socket interrupt is enabled.
 */
-#define IMR2_MGC			(1<<1)
+#define IMR2_MGC			(1<<0)	///< IMR2[0] (WOL in the datasheet)
 
 /** todo
     @brief
@@ -1592,7 +1596,7 @@ extern "C" {
 #define PHYCR_HALF_DUP			(1<<0)
 #define PHYCR_FULL_DUP			(0<<0)
 
-#define PHYCR1_RST				(0<<0)
+#define PHYCR1_RST				(1<<0)	///< PHYCR1[0]: 1 resets the PHY; it clears itself when done
 
 #define	PHYCR1_PWDN_ENABLE		(1<<5)
 #define	PHYCR1_PWDN_DISABLE		(0<<5)
@@ -1835,7 +1839,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define setMR(mr) 	WIZCHIP_WRITE(MR,mr)
 #else
-#define setMR(mr)    (*((uint8_t*)MR) = mr)
+#define setMR(mr)    (*((volatile uint8_t*)MR) = mr)
 #endif
 
 /**
@@ -1847,7 +1851,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 #if (_WIZCHIP_IO_MODE_ & _WIZCHIP_IO_MODE_SPI_)
 #define getMR() 		WIZCHIP_READ(MR)
 #else
-#define getMR()      (*(uint8_t*)MR)
+#define getMR()      (*(volatile uint8_t*)MR)
 #endif
 
 /**
@@ -2294,8 +2298,10 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @sa setPHYRAR()
 */
 //read the value of the phy data input register
+//PHYDIR and PHYDOR hold the high byte at the lower address, as wiz_mdio_write() and
+//wiz_mdio_read() use them (measured on W5100S silicon).
 #define getPHYDIR() \
-		(((uint16_t)WIZCHIP_READ(PHYDIR+1) << 8) + WIZCHIP_READ(PHYDIR))
+		(((uint16_t)WIZCHIP_READ(PHYDIR) << 8) + WIZCHIP_READ(PHYDIR+1))
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -2305,8 +2311,8 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 */
 //write the value of the phy data input register
 #define setPHYDIR(phydir) {\
-		WIZCHIP_WRITE(PHYDIR+1, (uint8_t)(phydir >> 8)); \
-		WIZCHIP_WRITE(PHYDIR, (uint8_t) phydir); \
+		WIZCHIP_WRITE(PHYDIR, (uint8_t)(phydir >> 8)); \
+		WIZCHIP_WRITE(PHYDIR+1, (uint8_t) phydir); \
 	}
 
 /**
@@ -2317,7 +2323,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
 */
 //read the value of the phy data output register
 #define getPHYDOR()	\
-		(((uint16_t)WIZCHIP_READ(PHYDOR+1) << 8) + WIZCHIP_READ(PHYDOR))
+		(((uint16_t)WIZCHIP_READ(PHYDOR) << 8) + WIZCHIP_READ(PHYDOR+1))
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -2621,9 +2627,9 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @brief LOCK Chip Information
     @sa CHIPULLOCK()
 */
-/*Network information lock/unlock*/
+/*Network information lock/unlock: NETLCKR 0xC5 locks, 0x3A unlocks*/
 #define NETLOCK()	\
-		WIZCHIP_WRITE(NETLCKR,0x3A)
+		WIZCHIP_WRITE(NETLCKR,0xC5)
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -2631,7 +2637,7 @@ void     WIZCHIP_WRITE_BUF(uint32_t AddrSel, uint8_t* pBuf, uint16_t len);
     @sa CHIPLOCK()
 */
 #define NETUNLOCK()	\
-		WIZCHIP_WRITE(NETLCKR,0xC5)
+		WIZCHIP_WRITE(NETLCKR,0x3A)
 
 /**
     @ingroup Common_register_access_function_W5100S
@@ -3299,6 +3305,12 @@ void wiz_mdio_write(uint8_t PHYMDIO_regadr, uint16_t var);
     @return The value of the PHY register
 */
 uint16_t wiz_mdio_read(uint8_t PHYMDIO_regadr);
+
+/**
+    @brief 1 when the last MDIO command did not complete within @ref WIZCHIP_WAIT_LIMIT reads.
+    @details The chip did not answer (report v1.1); the value read is then not valid.
+*/
+extern uint8_t wiz_mdio_timeout;
 
 /**
     @ingroup Special_function_W5100S

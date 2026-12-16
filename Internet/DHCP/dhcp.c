@@ -50,6 +50,8 @@
 //
 //*****************************************************************************
 
+#include <string.h>
+
 #include "socket.h"
 #include "dhcp.h"
 
@@ -67,6 +69,9 @@
 #define STATE_DHCP_REREQUEST     4        ///< send REQUEST for maintaining leased IP
 #define STATE_DHCP_RELEASE       5        ///< No use
 #define STATE_DHCP_STOP          6        ///< Stop processing DHCP
+#define STATE_DHCP_DECLINED      7        ///< DHCPDECLINE sent; wait before a new DISCOVER
+
+#define DHCP_DECLINE_WAIT        10       ///< Seconds to wait after a DHCPDECLINE (RFC 2131 3.1)
 
 #define DHCP_FLAGSBROADCAST      0x8000   ///< The broadcast value of flags in @ref RIP_MSG 
 #define DHCP_FLAGSUNICAST        0x0000   ///< The unicast   value of flags in @ref RIP_MSG
@@ -96,6 +101,7 @@
 
 #define OPT_SIZE                 312               /// Max OPT size of @ref RIP_MSG
 #define RIP_MSG_SIZE             (236+OPT_SIZE)    /// Max size of @ref RIP_MSG
+#define DHCP_FIXED_LEN           240               /// Fixed part of @ref RIP_MSG (236) and the magic cookie (4)
 
 /*
     @brief DHCP option and value (cf. RFC1533)
@@ -209,6 +215,12 @@ uint32_t dhcp_lease_time   			= INFINITE_LEASETIME;
 volatile uint32_t dhcp_tick_1s      = 0;                 // unit 1 second
 uint32_t dhcp_tick_next    			= DHCP_WAIT_TIME ;
 
+/* The lease whose address is in the chip. dhcp_lease_tick counts seconds since
+   its ACK; it is separate from dhcp_tick_1s, which retransmissions reset. */
+static uint8_t           dhcp_has_lease  = 0;    // 1 while a leased address is in the chip
+static uint32_t          dhcp_lease_len  = 0;    // its lease time, unit 1 second
+static volatile uint32_t dhcp_lease_tick = 0;    // unit 1 second
+
 uint32_t DHCP_XID;      // Any number
 
 RIP_MSG* pDHCPMSG;      // Buffer pointer for DHCP processing
@@ -216,6 +228,24 @@ RIP_MSG* pDHCPMSG;      // Buffer pointer for DHCP processing
 uint8_t HOST_NAME[] = DCHP_HOST_NAME;
 
 uint8_t DHCP_CHADDR[6]; // DHCP Client MAC address.
+
+/* Options of the last reply parsed by parseDHCPMSG(). DHCP_run() applies them
+   only for a reply that the current state accepts. */
+typedef struct {
+    uint8_t  sn[4];
+    uint8_t  gw[4];
+    uint8_t  dns[4];
+    uint8_t  sip[4];
+    uint8_t  real_sip[4];
+    uint32_t lease;
+    uint8_t  has_sn;
+    uint8_t  has_gw;
+    uint8_t  has_dns;
+    uint8_t  has_sip;
+    uint8_t  has_lease;
+} dhcp_rx_t;
+
+static dhcp_rx_t dhcp_rx;
 
 /* The default callback function */
 void default_ip_assign(void);
@@ -250,69 +280,108 @@ uint8_t  check_DHCP_timeout(void);
 void     reset_DHCP_timeout(void);
 
 /* Parse message as OFFER and ACK and NACK from DHCP server.*/
-int8_t   parseDHCPCMSG(void);
+int8_t   parseDHCPMSG(void);
 
-/* The default handler of ip assign first */
-void default_ip_assign(void) {
+#if _WIZCHIP_ == W5100S
+/* 1 when the registers hold the given values; NULL leaves a register out. */
+static uint8_t dhcp_netregs_are(uint8_t *mac, uint8_t *ip, uint8_t *sn, uint8_t *gw) {
+    uint8_t now[6];
+    if (mac) {
+        getSHAR(now);
+        if (memcmp(now, mac, 6) != 0) {
+            return 0;
+        }
+    }
+    if (ip) {
+        getSIPR(now);
+        if (memcmp(now, ip, 4) != 0) {
+            return 0;
+        }
+    }
+    if (sn) {
+        getSUBR(now);
+        if (memcmp(now, sn, 4) != 0) {
+            return 0;
+        }
+    }
+    if (gw) {
+        getGAR(now);
+        if (memcmp(now, gw, 4) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Called after the writes. NETLCKR of the W5100S is write-only and no register
+   reports the network lock; a lock shows as writes to SHAR, SIPR, SUBR and GAR
+   that did not take (measured on W5100S silicon). The lock is then opened, the
+   values are written again and, when that made them take, the lock is set again. */
+static void dhcp_w5100s_netlock_retry(uint8_t *mac, uint8_t *ip, uint8_t *sn, uint8_t *gw) {
+    if (dhcp_netregs_are(mac, ip, sn, gw)) {
+        return;
+    }
+    NETUNLOCK();
+    if (mac) {
+        setSHAR(mac);
+    }
+    if (ip) {
+        setSIPR(ip);
+    }
+    if (sn) {
+        setSUBR(sn);
+    }
+    if (gw) {
+        setGAR(gw);
+    }
+    if (dhcp_netregs_are(mac, ip, sn, gw)) {
+        NETLOCK();
+    }
+}
+#endif
+
+/* Writes the leased address, subnet mask and gateway to the chip.
+   The W6100, W6300 and W5100S ignore writes to these registers while the
+   network lock is set, so the lock is opened for the writes and then restored
+   as it was. */
+static void dhcp_write_netinfo(void) {
+#if (_WIZCHIP_ == W6100) || (_WIZCHIP_ == W6300)
+    uint8_t netlocked = (uint8_t)(getSYSR() & SYSR_NETL);
+    if (netlocked) {
+        NETUNLOCK();
+    }
+#endif
     setSIPR(DHCP_allocated_ip);
     setSUBR(DHCP_allocated_sn);
     setGAR (DHCP_allocated_gw);
+#if (_WIZCHIP_ == W6100) || (_WIZCHIP_ == W6300)
+    if (netlocked) {
+        NETLOCK();
+    }
+#elif _WIZCHIP_ == W5100S
+    dhcp_w5100s_netlock_retry(NULL, DHCP_allocated_ip, DHCP_allocated_sn, DHCP_allocated_gw);
+#endif
 }
 
-/* The default handler of ip changed */
+/* The default handler of ip assign first */
+void default_ip_assign(void) {
+    dhcp_write_netinfo();
+}
+
+/* The default handler of ip changed.
+   Only the address registers are rewritten. The chip is not reset, so other
+   sockets, socket buffer sizes, timeouts, interrupt masks and IPv6 addresses
+   are kept. Connections made with the old address no longer work; the
+   application has to open them again. */
 void default_ip_update(void) {
-    /* WIZchip Software Reset */
-#if 1
-    // 20231019 taylor//teddy 240122
-#if (_WIZCHIP_ == 6100)||(_WIZCHIP_ == 6300)
-    CHIPUNLOCK();
-    setSYCR0(SYCR0_RST);
-    CHIPLOCK();
-    getSYSR();
-#else
-    setMR(MR_RST);
-    getMR(); // for delay
-#endif
-#else
-    setMR(MR_RST);
-    getMR(); // for delay
-#endif
-    default_ip_assign();
-#if _WIZCHIP_ == W6100
-    NETUNLOCK();
-    setSHAR(DHCP_CHADDR);
-    NETLOCK();
-#else
-    setSHAR(DHCP_CHADDR);
-#endif
+    dhcp_write_netinfo();
 }
 
-/* The default handler of ip changed */
+/* The default handler of ip conflict.
+   The declined address was never written to the chip, and DHCP_run() has
+   already removed any address still in use, so the address registers hold no
+   address. The chip is not reset: other sockets and chip settings are kept. */
 void default_ip_conflict(void) {
-    // WIZchip Software Reset
-#if 1
-    // 20231019 taylor//teddy 240122
-#if (_WIZCHIP_ == 6100)||(_WIZCHIP_ == 6300)
-    // 20231019 taylor
-    CHIPUNLOCK();
-    setSYCR0(SYCR0_RST);
-    CHIPLOCK();
-    getSYSR();
-#else
-    setMR(MR_RST);
-    getMR(); // for delay
-#endif
-#else
-    setMR(MR_RST);
-    getMR(); // for delay
-#endif
-#if _WIZCHIP_ == W6100
-    NETUNLOCK();
-    setSHAR(DHCP_CHADDR);
-    NETLOCK();
-#else
-    setSHAR(DHCP_CHADDR);
-#endif
 }
 
 /* register the call back func. */
@@ -395,41 +464,31 @@ void makeDHCPMSG(void) {
     pDHCPMSG->OPT[3] = (uint8_t) (MAGIC_COOKIE & 0x000000FF) >>  0;
 }
 
-/* SEND DHCP DISCOVER */
-void send_DHCP_DISCOVER(void) {
-    uint16_t i;
-    uint8_t ip[4];
-    uint16_t k = 0;
-
-    makeDHCPMSG();
-    DHCP_SIP[0] = 0;
-    DHCP_SIP[1] = 0;
-    DHCP_SIP[2] = 0;
-    DHCP_SIP[3] = 0;
-    DHCP_REAL_SIP[0] = 0;
-    DHCP_REAL_SIP[1] = 0;
-    DHCP_REAL_SIP[2] = 0;
-    DHCP_REAL_SIP[3] = 0;
-
-    k = 4;     // because MAGIC_COOKIE already made by makeDHCPMSG()
-
-    // Option Request Param
+/* Writes the message type and client identifier options after the magic
+   cookie. Returns the index of the next option. */
+static uint16_t dhcp_opt_begin(uint8_t msgtype) {
+    uint16_t k = 4;     // because MAGIC_COOKIE already made by makeDHCPMSG()
     pDHCPMSG->OPT[k++] = dhcpMessageType;
     pDHCPMSG->OPT[k++] = 0x01;
-    pDHCPMSG->OPT[k++] = DHCP_DISCOVER;
-
-    // Client identifier
+    pDHCPMSG->OPT[k++] = msgtype;
     pDHCPMSG->OPT[k++] = dhcpClientIdentifier;
     pDHCPMSG->OPT[k++] = 0x07;
     pDHCPMSG->OPT[k++] = 0x01;
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[0];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[1];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[2];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[3];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[4];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[5];
+    memcpy(&pDHCPMSG->OPT[k], DHCP_CHADDR, 6);
+    return (uint16_t)(k + 6);
+}
 
-    // host name
+/* Writes a 4-byte address option at index k. Returns the index of the next option. */
+static uint16_t dhcp_opt_addr(uint16_t k, uint8_t code, const uint8_t * addr) {
+    pDHCPMSG->OPT[k++] = code;
+    pDHCPMSG->OPT[k++] = 0x04;
+    memcpy(&pDHCPMSG->OPT[k], addr, 4);
+    return (uint16_t)(k + 4);
+}
+
+/* Writes the host name option at index k. Returns the index of the next option. */
+static uint16_t dhcp_opt_hostname(uint16_t k) {
+    uint16_t i;
     pDHCPMSG->OPT[k++] = hostName;
     pDHCPMSG->OPT[k++] = 0;          // fill zero length of hostname
     for (i = 0 ; HOST_NAME[i] != 0; i++) {
@@ -442,6 +501,28 @@ void send_DHCP_DISCOVER(void) {
     pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[5] >> 4);
     pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[5]);
     pDHCPMSG->OPT[k - (i + 6 + 1)] = i + 6; // length of hostname
+    return k;
+}
+
+/* Writes the end option at index k and zero-fills the rest of the options. */
+static void dhcp_opt_end(uint16_t k) {
+    pDHCPMSG->OPT[k++] = endOption;
+    if (k < OPT_SIZE) {
+        memset(&pDHCPMSG->OPT[k], 0, OPT_SIZE - k);
+    }
+}
+
+/* SEND DHCP DISCOVER */
+void send_DHCP_DISCOVER(void) {
+    uint8_t ip[4];
+    uint16_t k;
+
+    makeDHCPMSG();
+    memset(DHCP_SIP, 0, 4);
+    memset(DHCP_REAL_SIP, 0, 4);
+
+    k = dhcp_opt_begin(DHCP_DISCOVER);
+    k = dhcp_opt_hostname(k);
 
     pDHCPMSG->OPT[k++] = dhcpParamRequest;
     pDHCPMSG->OPT[k++] = 0x06;	// length of request
@@ -451,17 +532,10 @@ void send_DHCP_DISCOVER(void) {
     pDHCPMSG->OPT[k++] = domainName;
     pDHCPMSG->OPT[k++] = dhcpT1value;
     pDHCPMSG->OPT[k++] = dhcpT2value;
-    pDHCPMSG->OPT[k++] = endOption;
-
-    for (i = k; i < OPT_SIZE; i++) {
-        pDHCPMSG->OPT[i] = 0;
-    }
+    dhcp_opt_end(k);
 
     // send broadcasting packet
-    ip[0] = 255;
-    ip[1] = 255;
-    ip[2] = 255;
-    ip[3] = 255;
+    memset(ip, 0xFF, 4);
 
 #ifdef _DHCP_DEBUG_
     printf("> Send DHCP_DISCOVER\r\n");
@@ -481,76 +555,28 @@ void send_DHCP_DISCOVER(void) {
 
 /* SEND DHCP REQUEST */
 void send_DHCP_REQUEST(void) {
-    int i;
     uint8_t ip[4];
-    uint16_t k = 0;
+    uint16_t k;
 
     makeDHCPMSG();
 
     if (dhcp_state == STATE_DHCP_LEASED || dhcp_state == STATE_DHCP_REREQUEST) {
         *((uint8_t*)(&pDHCPMSG->flags))   = ((DHCP_FLAGSUNICAST & 0xFF00) >> 8);
         *((uint8_t*)(&pDHCPMSG->flags) +1) = (DHCP_FLAGSUNICAST & 0x00FF);
-        pDHCPMSG->ciaddr[0] = DHCP_allocated_ip[0];
-        pDHCPMSG->ciaddr[1] = DHCP_allocated_ip[1];
-        pDHCPMSG->ciaddr[2] = DHCP_allocated_ip[2];
-        pDHCPMSG->ciaddr[3] = DHCP_allocated_ip[3];
-        ip[0] = DHCP_SIP[0];
-        ip[1] = DHCP_SIP[1];
-        ip[2] = DHCP_SIP[2];
-        ip[3] = DHCP_SIP[3];
+        memcpy(pDHCPMSG->ciaddr, DHCP_allocated_ip, 4);
+        memcpy(ip, DHCP_SIP, 4);
     } else {
-        ip[0] = 255;
-        ip[1] = 255;
-        ip[2] = 255;
-        ip[3] = 255;
+        memset(ip, 0xFF, 4);
     }
 
-    k = 4;      // because MAGIC_COOKIE already made by makeDHCPMSG()
-
-    // Option Request Param.
-    pDHCPMSG->OPT[k++] = dhcpMessageType;
-    pDHCPMSG->OPT[k++] = 0x01;
-    pDHCPMSG->OPT[k++] = DHCP_REQUEST;
-
-    pDHCPMSG->OPT[k++] = dhcpClientIdentifier;
-    pDHCPMSG->OPT[k++] = 0x07;
-    pDHCPMSG->OPT[k++] = 0x01;
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[0];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[1];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[2];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[3];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[4];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[5];
+    k = dhcp_opt_begin(DHCP_REQUEST);
 
     if (ip[3] == 255) { // if(dchp_state == STATE_DHCP_LEASED || dchp_state == DHCP_REREQUEST_STATE)
-        pDHCPMSG->OPT[k++] = dhcpRequestedIPaddr;
-        pDHCPMSG->OPT[k++] = 0x04;
-        pDHCPMSG->OPT[k++] = DHCP_allocated_ip[0];
-        pDHCPMSG->OPT[k++] = DHCP_allocated_ip[1];
-        pDHCPMSG->OPT[k++] = DHCP_allocated_ip[2];
-        pDHCPMSG->OPT[k++] = DHCP_allocated_ip[3];
-
-        pDHCPMSG->OPT[k++] = dhcpServerIdentifier;
-        pDHCPMSG->OPT[k++] = 0x04;
-        pDHCPMSG->OPT[k++] = DHCP_SIP[0];
-        pDHCPMSG->OPT[k++] = DHCP_SIP[1];
-        pDHCPMSG->OPT[k++] = DHCP_SIP[2];
-        pDHCPMSG->OPT[k++] = DHCP_SIP[3];
+        k = dhcp_opt_addr(k, dhcpRequestedIPaddr, DHCP_allocated_ip);
+        k = dhcp_opt_addr(k, dhcpServerIdentifier, DHCP_SIP);
     }
 
-    // host name
-    pDHCPMSG->OPT[k++] = hostName;
-    pDHCPMSG->OPT[k++] = 0; // length of hostname
-    for (i = 0 ; HOST_NAME[i] != 0; i++) {
-        pDHCPMSG->OPT[k++] = HOST_NAME[i];
-    }
-    pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[3] >> 4);
-    pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[3]);
-    pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[4] >> 4);
-    pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[4]);
-    pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[5] >> 4);
-    pDHCPMSG->OPT[k++] = NibbleToHex(DHCP_CHADDR[5]);
-    pDHCPMSG->OPT[k - (i + 6 + 1)] = i + 6; // length of hostname
+    k = dhcp_opt_hostname(k);
 
     pDHCPMSG->OPT[k++] = dhcpParamRequest;
     pDHCPMSG->OPT[k++] = 0x08;
@@ -562,11 +588,7 @@ void send_DHCP_REQUEST(void) {
     pDHCPMSG->OPT[k++] = dhcpT2value;
     pDHCPMSG->OPT[k++] = performRouterDiscovery;
     pDHCPMSG->OPT[k++] = staticRoute;
-    pDHCPMSG->OPT[k++] = endOption;
-
-    for (i = k; i < OPT_SIZE; i++) {
-        pDHCPMSG->OPT[i] = 0;
-    }
+    dhcp_opt_end(k);
 
 #ifdef _DHCP_DEBUG_
     printf("> Send DHCP_REQUEST\r\n");
@@ -587,57 +609,21 @@ void send_DHCP_REQUEST(void) {
 
 /* SEND DHCP DHCPDECLINE */
 void send_DHCP_DECLINE(void) {
-    int i;
     uint8_t ip[4];
-    uint16_t k = 0;
+    uint16_t k;
 
     makeDHCPMSG();
-
-    k = 4;      // because MAGIC_COOKIE already made by makeDHCPMSG()
 
     *((uint8_t*)(&pDHCPMSG->flags))   = ((DHCP_FLAGSUNICAST & 0xFF00) >> 8);
     *((uint8_t*)(&pDHCPMSG->flags) +1) = (DHCP_FLAGSUNICAST & 0x00FF);
 
-    // Option Request Param.
-    pDHCPMSG->OPT[k++] = dhcpMessageType;
-    pDHCPMSG->OPT[k++] = 0x01;
-    pDHCPMSG->OPT[k++] = DHCP_DECLINE;
-
-    pDHCPMSG->OPT[k++] = dhcpClientIdentifier;
-    pDHCPMSG->OPT[k++] = 0x07;
-    pDHCPMSG->OPT[k++] = 0x01;
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[0];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[1];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[2];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[3];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[4];
-    pDHCPMSG->OPT[k++] = DHCP_CHADDR[5];
-
-    pDHCPMSG->OPT[k++] = dhcpRequestedIPaddr;
-    pDHCPMSG->OPT[k++] = 0x04;
-    pDHCPMSG->OPT[k++] = DHCP_allocated_ip[0];
-    pDHCPMSG->OPT[k++] = DHCP_allocated_ip[1];
-    pDHCPMSG->OPT[k++] = DHCP_allocated_ip[2];
-    pDHCPMSG->OPT[k++] = DHCP_allocated_ip[3];
-
-    pDHCPMSG->OPT[k++] = dhcpServerIdentifier;
-    pDHCPMSG->OPT[k++] = 0x04;
-    pDHCPMSG->OPT[k++] = DHCP_SIP[0];
-    pDHCPMSG->OPT[k++] = DHCP_SIP[1];
-    pDHCPMSG->OPT[k++] = DHCP_SIP[2];
-    pDHCPMSG->OPT[k++] = DHCP_SIP[3];
-
-    pDHCPMSG->OPT[k++] = endOption;
-
-    for (i = k; i < OPT_SIZE; i++) {
-        pDHCPMSG->OPT[i] = 0;
-    }
+    k = dhcp_opt_begin(DHCP_DECLINE);
+    k = dhcp_opt_addr(k, dhcpRequestedIPaddr, DHCP_allocated_ip);
+    k = dhcp_opt_addr(k, dhcpServerIdentifier, DHCP_SIP);
+    dhcp_opt_end(k);
 
     //send broadcasting packet
-    ip[0] = 0xFF;
-    ip[1] = 0xFF;
-    ip[2] = 0xFF;
-    ip[3] = 0xFF;
+    memset(ip, 0xFF, 4);
 
 #ifdef _DHCP_DEBUG_
     printf("\r\n> Send DHCP_DECLINE\r\n");
@@ -655,140 +641,273 @@ void send_DHCP_DECLINE(void) {
 #endif
 }
 
+/* Drops what is left in the DHCP socket, including the rest of a datagram
+   longer than the buffer, by reopening it. Datagrams queued behind it are
+   dropped too; the retransmission timer sends the request again. */
+static void dhcp_flush_socket(void) {
+    close(DHCP_SOCKET);
+    socket(DHCP_SOCKET, Sn_MR_UDP, DHCP_CLIENT_PORT, 0x00);
+}
+
+/* Reads 4 bytes in network order. */
+static uint32_t dhcp_rd32(const uint8_t * p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Returns 1 if ip can be this host's address: not 0.0.0.0/8, loopback, multicast or reserved. */
+static uint8_t dhcp_ip_is_usable(const uint8_t * ip) {
+    return (uint8_t)(ip[0] != 0 && ip[0] != 127 && ip[0] < 224);
+}
+
+/* Applies the options of the last parsed reply. */
+static void dhcp_commit_rx(void) {
+    if (dhcp_rx.has_sn) {
+        memcpy(DHCP_allocated_sn, dhcp_rx.sn, 4);
+    }
+    if (dhcp_rx.has_gw) {
+        memcpy(DHCP_allocated_gw, dhcp_rx.gw, 4);
+    }
+    if (dhcp_rx.has_dns) {
+        memcpy(DHCP_allocated_dns, dhcp_rx.dns, 4);
+    }
+    if (dhcp_rx.has_lease) {
+        dhcp_lease_time = dhcp_rx.lease;
+#ifdef _DHCP_DEBUG_
+        dhcp_lease_time = 10;
+#endif
+    }
+    if (dhcp_rx.has_sip) {
+        memcpy(DHCP_SIP, dhcp_rx.sip, 4);
+        memcpy(DHCP_REAL_SIP, dhcp_rx.real_sip, 4);
+    }
+}
+
+/* Removes the leased address, subnet mask and gateway from the chip, whatever
+   callbacks are registered, so that the address stops being used at once.
+   Returns DHCP_IP_LOST if an address was removed, DHCP_RUNNING otherwise. */
+static uint8_t dhcp_drop_lease(void) {
+    if (!dhcp_has_lease) {
+        return DHCP_RUNNING;
+    }
+    dhcp_has_lease = 0;
+    memset(DHCP_allocated_ip, 0, 4);
+    memset(DHCP_allocated_sn, 0, 4);
+    memset(DHCP_allocated_gw, 0, 4);
+    dhcp_write_netinfo();
+    return DHCP_IP_LOST;
+}
+
+/* Starts the configuration over (RFC 2131 3.1, 4.4.5): the address is removed
+   and the next DHCP_run() sends a DISCOVER from 0.0.0.0. */
+static uint8_t dhcp_restart(void) {
+    uint8_t ret = dhcp_drop_lease();
+    reset_DHCP_timeout();
+    dhcp_state = STATE_DHCP_INIT;
+    return ret;
+}
+
+/* Marks the ACK just accepted as the start of the current lease. */
+static void dhcp_start_lease(void) {
+    dhcp_lease_tick = 0;
+    dhcp_lease_len = dhcp_lease_time;
+}
+
+/* The settings of the lease in the chip: address, mask, gateway, DNS server
+   (4 bytes each) and lease time. When a renewal gets no answer, the client
+   looks for a server with DISCOVER while it keeps using that lease (until it
+   expires); an OFFER then overwrites DHCP_allocated_* before any ACK. This
+   copy gives the getters the lease back when that attempt fails. */
+static uint8_t  dhcp_kept[16];
+static uint32_t dhcp_kept_time;
+static uint8_t * const dhcp_lease_vars[4] = {
+    DHCP_allocated_ip, DHCP_allocated_sn, DHCP_allocated_gw, DHCP_allocated_dns
+};
+
+/* restore 0: copies the lease settings aside; 1: puts them back. */
+static void dhcp_kept_lease(uint8_t restore) {
+    uint8_t i;
+    for (i = 0; i < 4; i++) {
+        if (restore) {
+            memcpy(dhcp_lease_vars[i], &dhcp_kept[i * 4], 4);
+        } else {
+            memcpy(&dhcp_kept[i * 4], dhcp_lease_vars[i], 4);
+        }
+    }
+    if (restore) {
+        dhcp_lease_time = dhcp_kept_time;
+    } else {
+        dhcp_kept_time = dhcp_lease_time;
+    }
+}
+
 /* PARSE REPLY pDHCPMSG */
+/* Returns the DHCP message type of a reply for this client, or 0.
+   The options are kept in dhcp_rx; DHCP_run() decides whether to apply them. */
 int8_t parseDHCPMSG(void) {
-    uint8_t svr_addr[6];
+    uint8_t svr_addr[16];      // W6100/W6300 report up to 16 address bytes
     uint16_t  svr_port;
     uint16_t len;
+    uint16_t rem;
+    uint16_t off;
+    int32_t rlen;
 
-    uint8_t * p;
-    uint8_t * e;
+    const uint8_t * msg = (const uint8_t *)pDHCPMSG;
+    const uint8_t * p;
     uint8_t type = 0;
     uint8_t opt_len;
+    uint8_t truncated;
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
     // 20231019 taylor
     uint8_t addr_len;
 #endif
 
     if ((len = getSn_RX_RSR(DHCP_SOCKET)) > 0) {
+        if (len > RIP_MSG_SIZE) {
+            len = RIP_MSG_SIZE;    // never write past the RIP_MSG buffer
+        }
+        svr_port = 0;
 #if 1
         // 20231019 taylor//teddy 240122
 #if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
-        len = recvfrom(DHCP_SOCKET, (uint8_t *)pDHCPMSG, len, svr_addr, &svr_port, &addr_len);
+        addr_len = 0;
+        rlen = recvfrom(DHCP_SOCKET, (uint8_t *)pDHCPMSG, len, svr_addr, &svr_port, &addr_len);
 #else
-        len = recvfrom(DHCP_SOCKET, (uint8_t *)pDHCPMSG, len, svr_addr, &svr_port);
+        rlen = recvfrom(DHCP_SOCKET, (uint8_t *)pDHCPMSG, len, svr_addr, &svr_port);
 #endif
 #else
-        len = recvfrom(DHCP_SOCKET, (uint8_t *)pDHCPMSG, len, svr_addr, &svr_port);
+        rlen = recvfrom(DHCP_SOCKET, (uint8_t *)pDHCPMSG, len, svr_addr, &svr_port);
 #endif
 #ifdef _DHCP_DEBUG_
-        printf("DHCP message : %d.%d.%d.%d(%d) %d received. \r\n", svr_addr[0], svr_addr[1], svr_addr[2], svr_addr[3], svr_port, len);
+        printf("DHCP message : %d.%d.%d.%d(%d) %d received. \r\n", svr_addr[0], svr_addr[1], svr_addr[2], svr_addr[3], svr_port, (int)rlen);
 #endif
     } else {
         return 0;
     }
+    if (rlen <= 0) {
+        return 0;              // receive failed or empty datagram
+    }
+    len = (uint16_t)rlen;
+    rem = 0;
+    getsockopt(DHCP_SOCKET, SO_REMAINSIZE, &rem);
+    truncated = (uint8_t)(rem != 0);
+    if (truncated) {
+        dhcp_flush_socket();
+    }
+#if ((_WIZCHIP_ == 6100) || (_WIZCHIP_ == 6300))
+    if (addr_len != 4) {
+        return 0;
+    }
+#endif
     if (svr_port == DHCP_SERVER_PORT) {
+        // a BOOTREPLY for our transaction, with the magic cookie
+        if ((len < DHCP_FIXED_LEN) || (msg[0] != DHCP_BOOTREPLY) ||
+                (dhcp_rd32(&msg[4]) != DHCP_XID) || (dhcp_rd32(&msg[236]) != (uint32_t)MAGIC_COOKIE)) {
+#ifdef _DHCP_DEBUG_
+            printf("Not a DHCP reply for this transaction. This message is ignored.\r\n");
+#endif
+            return 0;
+        }
         // compare mac address
-        if ((pDHCPMSG->chaddr[0] != DHCP_CHADDR[0]) || (pDHCPMSG->chaddr[1] != DHCP_CHADDR[1]) ||
-                (pDHCPMSG->chaddr[2] != DHCP_CHADDR[2]) || (pDHCPMSG->chaddr[3] != DHCP_CHADDR[3]) ||
-                (pDHCPMSG->chaddr[4] != DHCP_CHADDR[4]) || (pDHCPMSG->chaddr[5] != DHCP_CHADDR[5])) {
+        if (memcmp(pDHCPMSG->chaddr, DHCP_CHADDR, 6) != 0) {
 #ifdef _DHCP_DEBUG_
             printf("No My DHCP Message. This message is ignored.\r\n");
 #endif
             return 0;
         }
         //compare DHCP server ip address
-        if ((DHCP_SIP[0] != 0) || (DHCP_SIP[1] != 0) || (DHCP_SIP[2] != 0) || (DHCP_SIP[3] != 0)) {
-            if (((svr_addr[0] != DHCP_SIP[0]) || (svr_addr[1] != DHCP_SIP[1]) || (svr_addr[2] != DHCP_SIP[2]) || (svr_addr[3] != DHCP_SIP[3])) &&
-                    ((svr_addr[0] != DHCP_REAL_SIP[0]) || (svr_addr[1] != DHCP_REAL_SIP[1]) || (svr_addr[2] != DHCP_REAL_SIP[2]) || (svr_addr[3] != DHCP_REAL_SIP[3]))) {
+        if ((DHCP_SIP[0] | DHCP_SIP[1] | DHCP_SIP[2] | DHCP_SIP[3]) != 0) {
+            if ((memcmp(svr_addr, DHCP_SIP, 4) != 0) && (memcmp(svr_addr, DHCP_REAL_SIP, 4) != 0)) {
 #ifdef _DHCP_DEBUG_
                 printf("Another DHCP sever send a response message. This is ignored.\r\n");
 #endif
                 return 0;
             }
         }
-        p = (uint8_t *)(&pDHCPMSG->op);
-        p = p + 240;      // 240 = sizeof(RIP_MSG) + MAGIC_COOKIE size in RIP_MSG.opt - sizeof(RIP_MSG.opt)
-        e = p + (len - 240);
 
-        while (p < e) {
-
-            switch (*p) {
-
-            case endOption :
-                p = e;   // for break while(p < e)
+        // Every option must lie inside the received data. An option of an
+        // unexpected length is ignored; an option that runs past the end
+        // drops the whole message, unless the end is only where the buffer
+        // limit cut an oversized datagram.
+        memset(&dhcp_rx, 0, sizeof(dhcp_rx));
+        off = DHCP_FIXED_LEN;
+        while (off < len) {
+            if (msg[off] == padOption) {
+                off++;
+                continue;
+            }
+            if (msg[off] == endOption) {
                 break;
-            case padOption :
-                p++;
-                break;
+            }
+            if ((len - off < 2) || ((uint16_t)(len - off - 2) < msg[off + 1])) {
+                if (truncated) {
+                    break;
+                }
+                return 0;
+            }
+            opt_len = msg[off + 1];
+            p = &msg[off + 2];
+
+            switch (msg[off]) {
             case dhcpMessageType :
-                p++;
-                p++;
-                type = *p++;
+                if (opt_len == 1) {
+                    type = p[0];
+                }
                 break;
             case subnetMask :
-                p++;
-                p++;
-                DHCP_allocated_sn[0] = *p++;
-                DHCP_allocated_sn[1] = *p++;
-                DHCP_allocated_sn[2] = *p++;
-                DHCP_allocated_sn[3] = *p++;
+                if (opt_len == 4) {
+                    memcpy(dhcp_rx.sn, p, 4);
+                    dhcp_rx.has_sn = 1;
+                }
                 break;
             case routersOnSubnet :
-                p++;
-                opt_len = *p++;
-                DHCP_allocated_gw[0] = *p++;
-                DHCP_allocated_gw[1] = *p++;
-                DHCP_allocated_gw[2] = *p++;
-                DHCP_allocated_gw[3] = *p++;
-                p = p + (opt_len - 4);
+                if (opt_len >= 4 && (opt_len % 4) == 0) {
+                    memcpy(dhcp_rx.gw, p, 4);      // first router
+                    dhcp_rx.has_gw = 1;
+                }
                 break;
             case dns :
-                p++;
-                opt_len = *p++;
-                DHCP_allocated_dns[0] = *p++;
-                DHCP_allocated_dns[1] = *p++;
-                DHCP_allocated_dns[2] = *p++;
-                DHCP_allocated_dns[3] = *p++;
-                p = p + (opt_len - 4);
+                if (opt_len >= 4 && (opt_len % 4) == 0) {
+                    memcpy(dhcp_rx.dns, p, 4);     // first DNS server
+                    dhcp_rx.has_dns = 1;
+                }
                 break;
             case dhcpIPaddrLeaseTime :
-                p++;
-                opt_len = *p++;
-                dhcp_lease_time  = *p++;
-                dhcp_lease_time  = (dhcp_lease_time << 8) + *p++;
-                dhcp_lease_time  = (dhcp_lease_time << 8) + *p++;
-                dhcp_lease_time  = (dhcp_lease_time << 8) + *p++;
-#ifdef _DHCP_DEBUG_
-                dhcp_lease_time = 10;
-#endif
+                if (opt_len == 4) {
+                    dhcp_rx.lease = dhcp_rd32(p);
+                    dhcp_rx.has_lease = 1;
+                }
                 break;
             case dhcpServerIdentifier :
-                p++;
-                opt_len = *p++;
-                DHCP_SIP[0] = *p++;
-                DHCP_SIP[1] = *p++;
-                DHCP_SIP[2] = *p++;
-                DHCP_SIP[3] = *p++;
-                DHCP_REAL_SIP[0] = svr_addr[0];
-                DHCP_REAL_SIP[1] = svr_addr[1];
-                DHCP_REAL_SIP[2] = svr_addr[2];
-                DHCP_REAL_SIP[3] = svr_addr[3];
+                if (opt_len == 4) {
+                    memcpy(dhcp_rx.sip, p, 4);
+                    memcpy(dhcp_rx.real_sip, svr_addr, 4);
+                    dhcp_rx.has_sip = 1;
+                }
                 break;
             default :
-                p++;
-                opt_len = *p++;
-                p += opt_len;
                 break;
             } // switch
+            off = (uint16_t)(off + 2 + opt_len);
         } // while
     } // if
     return	type;
 }
 
+/*
+    A new transaction ID (RFC 2131: random), from the library's random source
+    (reg_wizchip_rand_cbfunc(), or rand()). The MAC is mixed in so that devices
+    still differ when that source is rand() with its fixed seed.
+*/
+static uint32_t dhcp_new_xid(void) {
+    return wizchip_rand32() ^ (((uint32_t)DHCP_CHADDR[2] << 24) | ((uint32_t)DHCP_CHADDR[3] << 16) |
+                               ((uint32_t)DHCP_CHADDR[4] << 8) | (uint32_t)DHCP_CHADDR[5]);
+}
+
 uint8_t DHCP_run(void) {
     uint8_t  type;
     uint8_t  ret;
+    uint8_t  netchanged;
+    uint8_t  same;
 
     if (dhcp_state == STATE_DHCP_STOP) {
         return DHCP_STOPPED;
@@ -801,24 +920,34 @@ uint8_t DHCP_run(void) {
     ret = DHCP_RUNNING;
     type = parseDHCPMSG();
 
+    // RFC 2131 4.4.5: an address whose lease has expired is not used any more.
+    if (dhcp_has_lease && (dhcp_lease_len != INFINITE_LEASETIME) && (dhcp_lease_tick >= dhcp_lease_len)) {
+#ifdef _DHCP_DEBUG_
+        printf("> Lease expired\r\n");
+#endif
+        return dhcp_restart();
+    }
+
     switch (dhcp_state) {
     case STATE_DHCP_INIT     :
-        DHCP_allocated_ip[0] = 0;
-        DHCP_allocated_ip[1] = 0;
-        DHCP_allocated_ip[2] = 0;
-        DHCP_allocated_ip[3] = 0;
+        if (dhcp_has_lease) {
+            dhcp_kept_lease(1);         // still in use until it expires (see check_DHCP_timeout())
+        } else {
+            memset(DHCP_allocated_ip, 0, 4);
+        }
+        // A new DISCOVER starts a new transaction (RFC 2131 4.1), also after a
+        // NAK, a DECLINE or a failure: late replies of the old one must not match.
+        DHCP_XID = dhcp_new_xid();
         send_DHCP_DISCOVER();
         dhcp_state = STATE_DHCP_DISCOVER;
         break;
     case STATE_DHCP_DISCOVER :
-        if (type == DHCP_OFFER) {
+        if ((type == DHCP_OFFER) && dhcp_ip_is_usable(pDHCPMSG->yiaddr)) {
 #ifdef _DHCP_DEBUG_
             printf("> Receive DHCP_OFFER\r\n");
 #endif
-            DHCP_allocated_ip[0] = pDHCPMSG->yiaddr[0];
-            DHCP_allocated_ip[1] = pDHCPMSG->yiaddr[1];
-            DHCP_allocated_ip[2] = pDHCPMSG->yiaddr[2];
-            DHCP_allocated_ip[3] = pDHCPMSG->yiaddr[3];
+            memcpy(DHCP_allocated_ip, pDHCPMSG->yiaddr, 4);
+            dhcp_commit_rx();
 
             send_DHCP_REQUEST();
             dhcp_state = STATE_DHCP_REQUEST;
@@ -828,22 +957,43 @@ uint8_t DHCP_run(void) {
         break;
 
     case STATE_DHCP_REQUEST :
-        if (type == DHCP_ACK) {
+        if ((type == DHCP_ACK) && dhcp_ip_is_usable(pDHCPMSG->yiaddr)) {
 
 #ifdef _DHCP_DEBUG_
             printf("> Receive DHCP_ACK\r\n");
 #endif
-            if (check_DHCP_leasedIP()) {
-                // Network info assignment from DHCP
-                dhcp_ip_assign();
+            // With a lease still in use (the search after an unanswered renewal),
+            // the address in use again needs no conflict probe and goes on like
+            // a renewal; another address, or a new mask or gateway, is a change.
+            same = (uint8_t)(dhcp_has_lease && (memcmp(pDHCPMSG->yiaddr, &dhcp_kept[0], 4) == 0));
+            netchanged = (uint8_t)(dhcp_has_lease &&
+                                   ((dhcp_rx.has_sn && memcmp(&dhcp_kept[4], dhcp_rx.sn, 4) != 0) ||
+                                    (dhcp_rx.has_gw && memcmp(&dhcp_kept[8], dhcp_rx.gw, 4) != 0)));
+            memcpy(DHCP_allocated_ip, pDHCPMSG->yiaddr, 4);   // the ACK's address is the one leased
+            dhcp_commit_rx();
+            dhcp_start_lease();
+            if (same || check_DHCP_leasedIP()) {
+                if (!dhcp_has_lease) {
+                    // Network info assignment from DHCP
+                    dhcp_ip_assign();
+                    ret = DHCP_IP_ASSIGN;
+                } else if (!same || netchanged) {
+                    dhcp_ip_update();
+                    ret = DHCP_IP_CHANGED;
+                } else {
+                    ret = DHCP_IP_LEASED;
+                }
+                dhcp_has_lease = 1;
+                dhcp_kept_lease(0);
                 reset_DHCP_timeout();
 
                 dhcp_state = STATE_DHCP_LEASED;
             } else {
-                // IP address conflict occurred
-                reset_DHCP_timeout();
+                // IP address conflict occurred: the DECLINE has been sent
+                ret = dhcp_drop_lease();
                 dhcp_ip_conflict();
-                dhcp_state = STATE_DHCP_INIT;
+                reset_DHCP_timeout();
+                dhcp_state = STATE_DHCP_DECLINED;
             }
         } else if (type == DHCP_NAK) {
 
@@ -851,9 +1001,7 @@ uint8_t DHCP_run(void) {
             printf("> Receive DHCP_NACK\r\n");
 #endif
 
-            reset_DHCP_timeout();
-
-            dhcp_state = STATE_DHCP_DISCOVER;
+            ret = dhcp_restart();
         } else {
             ret = check_DHCP_timeout();
         }
@@ -868,12 +1016,9 @@ uint8_t DHCP_run(void) {
 #endif
 
             type = 0;
-            OLD_allocated_ip[0] = DHCP_allocated_ip[0];
-            OLD_allocated_ip[1] = DHCP_allocated_ip[1];
-            OLD_allocated_ip[2] = DHCP_allocated_ip[2];
-            OLD_allocated_ip[3] = DHCP_allocated_ip[3];
+            memcpy(OLD_allocated_ip, DHCP_allocated_ip, 4);
 
-            DHCP_XID++;
+            DHCP_XID = dhcp_new_xid();       // a new transaction
 
             send_DHCP_REQUEST();
 
@@ -885,12 +1030,16 @@ uint8_t DHCP_run(void) {
 
     case STATE_DHCP_REREQUEST :
         ret = DHCP_IP_LEASED;
-        if (type == DHCP_ACK) {
+        if ((type == DHCP_ACK) && dhcp_ip_is_usable(pDHCPMSG->yiaddr)) {
+            // A new subnet mask or gateway is applied the same way as a new address.
+            netchanged = (uint8_t)((dhcp_rx.has_sn && memcmp(DHCP_allocated_sn, dhcp_rx.sn, 4) != 0) ||
+                                   (dhcp_rx.has_gw && memcmp(DHCP_allocated_gw, dhcp_rx.gw, 4) != 0));
+            memcpy(DHCP_allocated_ip, pDHCPMSG->yiaddr, 4);
+            dhcp_commit_rx();
+            dhcp_start_lease();
+            dhcp_kept_lease(0);
             dhcp_retry_count = 0;
-            if (OLD_allocated_ip[0] != DHCP_allocated_ip[0] ||
-                    OLD_allocated_ip[1] != DHCP_allocated_ip[1] ||
-                    OLD_allocated_ip[2] != DHCP_allocated_ip[2] ||
-                    OLD_allocated_ip[3] != DHCP_allocated_ip[3]) {
+            if ((memcmp(OLD_allocated_ip, DHCP_allocated_ip, 4) != 0) || netchanged) {
                 ret = DHCP_IP_CHANGED;
                 dhcp_ip_update();
 #ifdef _DHCP_DEBUG_
@@ -911,11 +1060,17 @@ uint8_t DHCP_run(void) {
             printf("> Receive DHCP_NACK, Failed to maintain ip\r\n");
 #endif
 
-            reset_DHCP_timeout();
-
-            dhcp_state = STATE_DHCP_DISCOVER;
+            ret = dhcp_restart();
         } else {
             ret = check_DHCP_timeout();
+        }
+        break;
+
+    case STATE_DHCP_DECLINED :
+        // RFC 2131 3.1: wait at least DHCP_DECLINE_WAIT seconds after a DECLINE.
+        if (dhcp_tick_1s > DHCP_DECLINE_WAIT) {
+            reset_DHCP_timeout();
+            dhcp_state = STATE_DHCP_INIT;
         }
         break;
     default :
@@ -928,6 +1083,16 @@ uint8_t DHCP_run(void) {
 void    DHCP_stop(void) {
     close(DHCP_SOCKET);
     dhcp_state = STATE_DHCP_STOP;
+}
+
+/* Seconds to wait after the n-th retransmission (0: after the first message),
+   doubling from DHCP_WAIT_TIME up to DHCP_MAX_WAIT_TIME (RFC 2131 4.1). */
+static uint32_t dhcp_wait_after(int8_t n) {
+    uint32_t w = DHCP_WAIT_TIME;
+    while ((n-- > 0) && (w < DHCP_MAX_WAIT_TIME)) {
+        w <<= 1;
+    }
+    return (w > DHCP_MAX_WAIT_TIME) ? DHCP_MAX_WAIT_TIME : w;
 }
 
 uint8_t check_DHCP_timeout(void) {
@@ -959,18 +1124,31 @@ uint8_t check_DHCP_timeout(void) {
             }
 
             dhcp_tick_1s = 0;
-            dhcp_tick_next = dhcp_tick_1s + DHCP_WAIT_TIME;
             dhcp_retry_count++;
+            dhcp_tick_next = dhcp_wait_after(dhcp_retry_count);
         }
-    } else { // timeout occurred
+    } else if (dhcp_tick_next < dhcp_tick_1s) { // timeout occurred: the last retransmission got no reply either
 
         switch (dhcp_state) {
         case STATE_DHCP_DISCOVER:
             dhcp_state = STATE_DHCP_INIT;
-            ret = DHCP_FAILED;
+            if (dhcp_has_lease) {
+                // A renewal got no answer and nobody answered the search either,
+                // but the lease is still in the chip and valid until it expires
+                // (then DHCP_IP_LOST): not a failure, the search goes on. Before,
+                // DHCP_FAILED here made applications set another address while
+                // the chip still used the leased one.
+                dhcp_kept_lease(1);
+            } else {
+                ret = DHCP_FAILED;
+            }
             break;
         case STATE_DHCP_REQUEST:
         case STATE_DHCP_REREQUEST:
+            if (dhcp_has_lease) {
+                dhcp_kept_lease(1);         // the REQUEST was for an OFFER, not the lease in use
+            }
+            DHCP_XID = dhcp_new_xid();      // a new transaction, as in STATE_DHCP_INIT
             send_DHCP_DISCOVER();
             dhcp_state = STATE_DHCP_DISCOVER;
             break;
@@ -1027,6 +1205,14 @@ int8_t check_DHCP_leasedIP(void) {
 
 void DHCP_init(uint8_t s, uint8_t * buf) {
     uint8_t zeroip[4] = {0, 0, 0, 0};
+#if (_WIZCHIP_ == W6100) || (_WIZCHIP_ == W6300)
+    // SHAR, SIPR and GAR are written below; a network lock set by the
+    // application is opened for them and set again at the end.
+    uint8_t netlocked = (uint8_t)(getSYSR() & SYSR_NETL);
+    if (netlocked) {
+        NETUNLOCK();
+    }
+#endif
     getSHAR(DHCP_CHADDR);
     if ((DHCP_CHADDR[0] | DHCP_CHADDR[1]  | DHCP_CHADDR[2] | DHCP_CHADDR[3] | DHCP_CHADDR[4] | DHCP_CHADDR[5]) == 0x00) {
         // assigning temporary mac address, you should be set SHAR before call this function.
@@ -1036,27 +1222,24 @@ void DHCP_init(uint8_t s, uint8_t * buf) {
         DHCP_CHADDR[3] = 0x00;
         DHCP_CHADDR[4] = 0x00;
         DHCP_CHADDR[5] = 0x00;
-#if _WIZCHIP_ == W6100
-        NETUNLOCK();
         setSHAR(DHCP_CHADDR);
-        NETLOCK();
-#else
-        setSHAR(DHCP_CHADDR);
-#endif
     }
 
     DHCP_SOCKET = s; // SOCK_DHCP
     pDHCPMSG = (RIP_MSG*)buf;
-    DHCP_XID = 0x12345678;
-    {
-        DHCP_XID += DHCP_CHADDR[3];
-        DHCP_XID += DHCP_CHADDR[4];
-        DHCP_XID += DHCP_CHADDR[5];
-        DHCP_XID += (DHCP_CHADDR[3] ^ DHCP_CHADDR[4] ^ DHCP_CHADDR[5]);
-    }
+    DHCP_XID = dhcp_new_xid();
     // WIZchip Netinfo Clear
     setSIPR(zeroip);
     setGAR(zeroip);
+#if (_WIZCHIP_ == W6100) || (_WIZCHIP_ == W6300)
+    if (netlocked) {
+        NETLOCK();
+    }
+#elif _WIZCHIP_ == W5100S
+    // SHAR, SIPR and GAR again with the network lock opened, if it was set
+    dhcp_w5100s_netlock_retry(DHCP_CHADDR, zeroip, NULL, zeroip);
+#endif
+    dhcp_has_lease = 0;
 
     reset_DHCP_timeout();
     dhcp_state = STATE_DHCP_INIT;
@@ -1072,34 +1255,23 @@ void reset_DHCP_timeout(void) {
 
 void DHCP_time_handler(void) {
     dhcp_tick_1s++;
+    dhcp_lease_tick++;
 }
 
 void getIPfromDHCP(uint8_t* ip) {
-    ip[0] = DHCP_allocated_ip[0];
-    ip[1] = DHCP_allocated_ip[1];
-    ip[2] = DHCP_allocated_ip[2];
-    ip[3] = DHCP_allocated_ip[3];
+    memcpy(ip, DHCP_allocated_ip, 4);
 }
 
 void getGWfromDHCP(uint8_t* ip) {
-    ip[0] = DHCP_allocated_gw[0];
-    ip[1] = DHCP_allocated_gw[1];
-    ip[2] = DHCP_allocated_gw[2];
-    ip[3] = DHCP_allocated_gw[3];
+    memcpy(ip, DHCP_allocated_gw, 4);
 }
 
 void getSNfromDHCP(uint8_t* ip) {
-    ip[0] = DHCP_allocated_sn[0];
-    ip[1] = DHCP_allocated_sn[1];
-    ip[2] = DHCP_allocated_sn[2];
-    ip[3] = DHCP_allocated_sn[3];
+    memcpy(ip, DHCP_allocated_sn, 4);
 }
 
 void getDNSfromDHCP(uint8_t* ip) {
-    ip[0] = DHCP_allocated_dns[0];
-    ip[1] = DHCP_allocated_dns[1];
-    ip[2] = DHCP_allocated_dns[2];
-    ip[3] = DHCP_allocated_dns[3];
+    memcpy(ip, DHCP_allocated_dns, 4);
 }
 
 uint32_t getDHCPLeasetime(void) {
