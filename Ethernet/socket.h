@@ -381,6 +381,9 @@ int8_t  disconnect(uint8_t sn);
             In block io mode, it waits until the previous send has completed (SEND_OK) and the socket buffer
             has room for the data, gives the data to the chip and returns. It does not wait until the data
             has been sent or acknowledged by the peer. \n
+            These waits have no time limit: a peer that keeps its receive window at zero can hold the
+            call for as long as the window stays closed. To avoid waiting, set @ref SOCK_IO_NONBLOCK with
+            ctlsocket(@ref CS_SET_IOMODE) around the call. \n
             In non-block io mode, it returns @ref SOCK_BUSY immediately, without taking any data, when the
             previous send has not completed or the socket buffer is not enough. Call it again with the same data. \n
     @param sn Socket number. It should be <b>0 ~ @ref \_WIZCHIP_SOCK_NUM_</b>.
@@ -400,10 +403,11 @@ int32_t send(uint8_t sn, uint8_t * buf, uint16_t len);
     @ingroup WIZnet_socket_APIs
     @brief	Receive data from the connected peer.
     @details It is used to read incoming data from the connected socket.\n
-            It waits for data as much as the application wants to receive.
+            It returns the data that is in the socket buffer, at most <I>len</I> bytes.
     @note    It is valid only in TCP server or client mode. It can't receive data greater than socket buffer size. \n
-            In block io mode, it doesn't return until data reception is completed - data is filled as <I>len</I> in socket buffer. \n
-            In non-block io mode, it return @ref SOCK_BUSY immediately when <I>len</I> is greater than data size in socket buffer. \n
+            In block io mode, it waits until the socket buffer has data. \n
+            In non-block io mode, it returns @ref SOCK_BUSY immediately, without reading anything, when the
+            socket buffer is empty, and otherwise reads the data as in block io mode. \n
 
     @param sn  Socket number. It should be <b>0 ~ @ref \_WIZCHIP_SOCK_NUM_</b>.
     @param buf Pointer buffer to read incoming data.
@@ -414,7 +418,7 @@ int32_t send(uint8_t sn, uint8_t * buf, uint16_t len);
                        @ref SOCKERR_SOCKMODE   - Invalid operation in the socket \n
                        @ref SOCKERR_SOCKNUM    - Invalid socket number \n
                        @ref SOCKERR_DATALEN    - zero data length \n
-                       @ref SOCK_BUSY          - Socket is busy.
+                       @ref SOCK_BUSY          - Socket is busy (non-block io mode only; no data has been received).
 */
 int32_t recv(uint8_t sn, uint8_t * buf, uint16_t len);
 
