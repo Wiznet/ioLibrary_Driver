@@ -582,7 +582,7 @@ tstamp changedatetime_to_seconds(void) {
             total_day += 30;
         }
         if (i == 3) {
-            if (l % 400 == 0 || l % 100 != 0 && l % 4 == 0) {
+            if (l % 400 == 0 || (l % 100 != 0 && l % 4 == 0)) {
                 total_day += 29;
             } else {
                 total_day += 28;
