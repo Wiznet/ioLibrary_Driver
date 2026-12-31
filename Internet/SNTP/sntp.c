@@ -97,55 +97,55 @@ void get_seconds_from_ntp_server(uint8_t *buf, uint16_t idx) {
     }
     switch (time_zone) {
     case 0:
-        seconds -=  12 * 3600;
+        seconds -=  12 * 3600L;
         break;
     case 1:
-        seconds -=  11 * 3600;
+        seconds -=  11 * 3600L;
         break;
     case 2:
-        seconds -=  10 * 3600;
+        seconds -=  10 * 3600L;
         break;
     case 3:
-        seconds -= (9 * 3600 + 30 * 60);
+        seconds -= (9 * 3600L + 30 * 60);
         break;
     case 4:
-        seconds -=  9 * 3600;
+        seconds -=  9 * 3600L;
         break;
     case 5:
     case 6:
-        seconds -=  8 * 3600;
+        seconds -=  8 * 3600L;
         break;
     case 7:
     case 8:
-        seconds -=  7 * 3600;
+        seconds -=  7 * 3600L;
         break;
     case 9:
     case 10:
-        seconds -=  6 * 3600;
+        seconds -=  6 * 3600L;
         break;
     case 11:
     case 12:
     case 13:
-        seconds -= 5 * 3600;
+        seconds -= 5 * 3600L;
         break;
     case 14:
-        seconds -= (4 * 3600 + 30 * 60);
+        seconds -= (4 * 3600L + 30 * 60);
         break;
     case 15:
     case 16:
-        seconds -=  4 * 3600;
+        seconds -=  4 * 3600L;
         break;
     case 17:
-        seconds -= (3 * 3600 + 30 * 60);
+        seconds -= (3 * 3600L + 30 * 60);
         break;
     case 18:
-        seconds -=  3 * 3600;
+        seconds -=  3 * 3600L;
         break;
     case 19:
-        seconds -=  2 * 3600;
+        seconds -=  2 * 3600L;
         break;
     case 20:
-        seconds -=  1 * 3600;
+        seconds -=  1 * 3600L;
         break;
     case 21:                            //�?
     case 22:
@@ -153,75 +153,75 @@ void get_seconds_from_ntp_server(uint8_t *buf, uint16_t idx) {
     case 23:
     case 24:
     case 25:
-        seconds +=  1 * 3600;
+        seconds +=  1 * 3600L;
         break;
     case 26:
     case 27:
-        seconds +=  2 * 3600;
+        seconds +=  2 * 3600L;
         break;
     case 28:
     case 29:
-        seconds +=  3 * 3600;
+        seconds +=  3 * 3600L;
         break;
     case 30:
-        seconds += (3 * 3600 + 30 * 60);
+        seconds += (3 * 3600L + 30 * 60);
         break;
     case 31:
-        seconds +=  4 * 3600;
+        seconds +=  4 * 3600L;
         break;
     case 32:
-        seconds += (4 * 3600 + 30 * 60);
+        seconds += (4 * 3600L + 30 * 60);
         break;
     case 33:
-        seconds +=  5 * 3600;
+        seconds +=  5 * 3600L;
         break;
     case 34:
-        seconds += (5 * 3600 + 30 * 60);
+        seconds += (5 * 3600L + 30 * 60);
         break;
     case 35:
-        seconds += (5 * 3600 + 45 * 60);
+        seconds += (5 * 3600L + 45 * 60);
         break;
     case 36:
-        seconds +=  6 * 3600;
+        seconds +=  6 * 3600L;
         break;
     case 37:
-        seconds += (6 * 3600 + 30 * 60);
+        seconds += (6 * 3600L + 30 * 60);
         break;
     case 38:
-        seconds +=  7 * 3600;
+        seconds +=  7 * 3600L;
         break;
     case 39:
-        seconds +=  8 * 3600;
+        seconds +=  8 * 3600L;
         break;
     case 40:
-        seconds +=  9 * 3600;
+        seconds +=  9 * 3600L;
         break;
     case 41:
-        seconds += (9 * 3600 + 30 * 60);
+        seconds += (9 * 3600L + 30 * 60);
         break;
     case 42:
-        seconds +=  10 * 3600;
+        seconds +=  10 * 3600L;
         break;
     case 43:
-        seconds += (10 * 3600 + 30 * 60);
+        seconds += (10 * 3600L + 30 * 60);
         break;
     case 44:
-        seconds +=  11 * 3600;
+        seconds +=  11 * 3600L;
         break;
     case 45:
-        seconds += (11 * 3600 + 30 * 60);
+        seconds += (11 * 3600L + 30 * 60);
         break;
     case 46:
-        seconds +=  12 * 3600;
+        seconds +=  12 * 3600L;
         break;
     case 47:
-        seconds += (12 * 3600 + 45 * 60);
+        seconds += (12 * 3600L + 45 * 60);
         break;
     case 48:
-        seconds +=  13 * 3600;
+        seconds +=  13 * 3600L;
         break;
     case 49:
-        seconds +=  14 * 3600;
+        seconds +=  14 * 3600L;
         break;
 
     }
@@ -596,7 +596,7 @@ tstamp changedatetime_to_seconds(void) {
     seconds = (tstamp)(total_day + Nowdatetime.dd - 1) * 24 * 3600;    // beyond 32 bits after 2036
     seconds += Nowdatetime.ss;//seconds
     seconds += Nowdatetime.mm * 60; //minute
-    seconds += Nowdatetime.hh * 3600; //hour
+    seconds += Nowdatetime.hh * 3600L; //hour
 
     return seconds;
 }
