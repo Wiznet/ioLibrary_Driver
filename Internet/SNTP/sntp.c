@@ -596,7 +596,7 @@ tstamp changedatetime_to_seconds(void) {
     seconds = (tstamp)(total_day + Nowdatetime.dd - 1) * 24 * 3600;    // beyond 32 bits after 2036
     seconds += Nowdatetime.ss;//seconds
     seconds += Nowdatetime.mm * 60; //minute
-    seconds += Nowdatetime.hh * 3600; //hour
+    seconds += Nowdatetime.hh * 3600L; //hour
 
     return seconds;
 }
